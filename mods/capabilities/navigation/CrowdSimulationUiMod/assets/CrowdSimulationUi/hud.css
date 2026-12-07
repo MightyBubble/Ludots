@@ -243,6 +243,8 @@
   flex-direction: column;
   align-items: stretch;
   padding: 0px 10px;
+  border-radius: 0px;
+  background-color: rgba(0, 0, 0, 0);
   color: rgba(130, 124, 115, 1);
   font-size: 12px;
   white-space: nowrap;
@@ -317,6 +319,7 @@
   border-style: solid;
   border-color: rgba(221, 216, 208, 1);
   border-radius: 3px;
+  background-color: rgba(250, 248, 245, 0);
   font-size: 12px;
   color: rgba(130, 124, 115, 1);
   white-space: nowrap;
@@ -551,6 +554,7 @@
   border-style: solid;
   border-color: rgba(221, 216, 208, 1);
   border-radius: 3px;
+  background-color: rgba(250, 248, 245, 1);
 }
 
 .nf-layer-row:hover {
@@ -855,9 +859,11 @@
 .nf-speed-btn {
   width: 28px;
   height: 36px;
+  padding: 0px;
   align-items: center;
   justify-content: center;
   border-radius: 3px;
+  background-color: rgba(0, 0, 0, 0);
 }
 
 .nf-speed-btn:hover,
@@ -880,10 +886,12 @@
 .nf-collapse {
   width: 36px;
   height: 36px;
+  padding: 0px;
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
   border-radius: 3px;
+  background-color: rgba(0, 0, 0, 0);
 }
 
 /* 右栏遥测 */
