@@ -297,35 +297,3 @@ public sealed class CrowdTerrainTypeOverlay
         }
     }
 }
-
-/// <summary>
-/// 地形类型开关只读能力 Mod 的动作。调试视图帧只读叠层是否打开，避免同一按键再切一次。
-/// </summary>
-internal sealed class CrowdTerrainOverlayInputSystem : ISystem<float>
-{
-    private readonly GameEngine _engine;
-    private readonly string _action;
-
-    public CrowdTerrainOverlayInputSystem(GameEngine engine, string action)
-    {
-        _engine = engine;
-        _action = action;
-    }
-
-    public void Initialize() { }
-    public void BeforeUpdate(in float t) { }
-    public void AfterUpdate(in float t) { }
-    public void Dispose() { }
-
-    public void Update(in float dt)
-    {
-        if (!_engine.TryGetService(CoreServiceKeys.CrowdSimulationRuntime, out CrowdSimulationRuntime? runtime)
-            || runtime?.TerrainTypeOverlay is not { } overlay)
-        {
-            return;
-        }
-
-        if (_engine.GetService(CoreServiceKeys.AuthoritativeInput) is not FrozenInputActionReader actions) return;
-        if (actions.PressedThisTick(_action)) overlay.SetEnabled(!overlay.Enabled);
-    }
-}

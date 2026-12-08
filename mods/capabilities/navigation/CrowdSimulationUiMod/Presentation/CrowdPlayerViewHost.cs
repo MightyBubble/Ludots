@@ -21,7 +21,9 @@ using Ludots.Core.Presentation.Utils;
 using Ludots.Core.Scripting;
 using Ludots.Platform.Abstractions;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 玩家视图：键鼠只提交指令或写选中集合，绘制走路线通道和屏幕覆盖层。
@@ -56,6 +58,11 @@ internal sealed class CrowdPlayerViewHost
     private readonly float _crossArmVisual;
 
     private CrowdSimSession? _boundSession;
+    private int _layersVersion;
+    private int _appliedLayersVersion = -1;
+    private int _appliedLayersUnitCount = -1;
+    private int _appliedLayersSpawnSeq = -1;
+    private CrowdSimSession? _appliedLayersSession;
     private bool[] _layers = Array.Empty<bool>();
     private int[] _agentIndex = Array.Empty<int>();
     private int[] _agentCounts = Array.Empty<int>();
@@ -120,6 +127,19 @@ internal sealed class CrowdPlayerViewHost
     private CrowdCommandCardState _card;
     private string? _latestShapeId;
     private CrowdOrderMode? _latestMode;
+    private CrowdSimSession? _scanSession;
+    private int _scanTick = -1;
+    private int _scanStateRevision = -1;
+    private int _scanSpawnSeq = -1;
+    private int _scanUnitCount = -1;
+    private int _scanViewer = int.MinValue;
+    private bool _scanFogHide;
+    private int _scanPlayer = int.MinValue;
+    private int _scanOrderCount = -1;
+    private int _scanLatestOrderId = int.MinValue;
+    private bool _scanHasFog;
+    private int _scanFogVisibilityRevision = -1;
+    private int _scanRecentOrderStateHash;
 
     public CrowdPlayerViewHost(GameEngine? engine, CrowdPlayerViewConfig config)
     {
@@ -157,6 +177,7 @@ internal sealed class CrowdPlayerViewHost
     public void Bind(CrowdSimSession session)
     {
         ArgumentNullException.ThrowIfNull(session);
+        _scanSession = null;
         _lineOfSight = session.Config.Fog.LineOfSight;
         int players = session.Config.PairRules.PlayerCount;
         if (players < 1 || players > MaxPlayers)
@@ -290,7 +311,7 @@ internal sealed class CrowdPlayerViewHost
         bool picked,
         double xCm,
         double yCm,
-        S4DeployDemoRuntime demo)
+        CrowdSandboxRuntime demo)
     {
         ArgumentNullException.ThrowIfNull(actions);
         ArgumentNullException.ThrowIfNull(demo);
@@ -318,11 +339,22 @@ internal sealed class CrowdPlayerViewHost
         if (session != null && Pressed(actions, keys.ToggleLayer) && (uint)_focus < (uint)_layers.Length)
         {
             _layers[_focus] = !_layers[_focus];
+            _layersVersion++;
         }
 
         if (session != null)
         {
-            ApplyLayers(session);
+            if (!ReferenceEquals(session, _appliedLayersSession) ||
+                _appliedLayersVersion != _layersVersion ||
+                _appliedLayersUnitCount != session.Units.Count ||
+                _appliedLayersSpawnSeq != session.SpawnSeq)
+            {
+                ApplyLayers(session);
+                _appliedLayersSession = session;
+                _appliedLayersVersion = _layersVersion;
+                _appliedLayersUnitCount = session.Units.Count;
+                _appliedLayersSpawnSeq = session.SpawnSeq;
+            }
         }
 
         if (session != null && Pressed(actions, keys.NextTeam))
@@ -573,85 +605,132 @@ internal sealed class CrowdPlayerViewHost
         int viewer = ViewerGroup(session);
         int recent = RecentOrders(session, _player, _recent);
         CrowdOrder? latest = recent > 0 ? _recent[0] : null;
-        for (int n = 0; n < recent; n++)
-        {
-            _notices[n] = new CrowdOrderNotice { Id = _recent[n]!.Id, Mode = _recent[n]!.Mode };
-        }
-
-        int planning = 0;
-        int moving = 0;
-        int arrived = 0;
-        int other = 0;
-        Array.Clear(_counts);
         int units = session.Units.Count;
-        for (int i = 0; i < units; i++)
+        int latestOrderId = latest?.Id ?? int.MinValue;
+        int orderCount = session.Orders.List.Count;
+        bool hasFog = session.Fog != null;
+        int fogVisibilityRevision = session.Fog?.VisibilityRevision ?? 0;
+        int recentOrderStateHash = ComputeRecentOrderStateHash(session, recent);
+        bool canReuseUnitScan =
+            _engine != null
+            && _sceneKind == 0
+            && ReferenceEquals(session, _scanSession)
+            && session.TickCount == _scanTick
+            && session.StateRevision == _scanStateRevision
+            && session.SpawnSeq == _scanSpawnSeq
+            && units == _scanUnitCount
+            && viewer == _scanViewer
+            && _fogHide == _scanFogHide
+            && _player == _scanPlayer
+            && orderCount == _scanOrderCount
+            && latestOrderId == _scanLatestOrderId
+            && hasFog == _scanHasFog
+            && fogVisibilityRevision == _scanFogVisibilityRevision
+            && recentOrderStateHash == _scanRecentOrderStateHash;
+
+        if (!canReuseUnitScan)
         {
-            Entity entity = session.Units.EntityAt(i);
-            int owner = session.World.Get<PlayerOwner>(entity).PlayerId;
-            if ((uint)owner < (uint)_counts.Length)
+            for (int n = 0; n < recent; n++)
             {
-                _counts[owner]++;
+                _notices[n] = new CrowdOrderNotice { Id = _recent[n]!.Id, Mode = _recent[n]!.Mode };
             }
 
-            bool shown = CrowdPlayerVisibility.UnitShown(session, viewer, i, _fogHide);
-            if (!session.World.Has<PresentationHidden>(entity))
+            int planning = 0;
+            int moving = 0;
+            int arrived = 0;
+            int other = 0;
+            Array.Clear(_counts);
+            for (int i = 0; i < units; i++)
             {
-                session.World.Add(entity, new PresentationHidden { Hidden = !shown });
-            }
-            else
-            {
-                ref PresentationHidden hidden = ref session.World.Get<PresentationHidden>(entity);
-                hidden.Hidden = !shown;
-            }
-
-            if (shown && _sceneKind != 0 && owner == _markPlayer)
-            {
-                DrawEnemyMark(session, routes, i);
-            }
-
-            if (latest == null)
-            {
-                continue;
-            }
-
-            var state = session.World.Get<CrowdSimulationUnitState>(entity);
-            if (!session.Groups.TryGet(state.GroupId, out CrowdNavGroupSet.Group group))
-            {
-                continue;
-            }
-
-            byte unitState = state.State;
-            for (int n = 1; n < recent; n++)
-            {
-                if (group.OrderId == _notices[n].Id)
+                Entity entity = session.Units.EntityAt(i);
+                int owner = session.World.Get<PlayerOwner>(entity).PlayerId;
+                if ((uint)owner < (uint)_counts.Length)
                 {
-                    CountNotice(ref _notices[n], group.Planning, unitState);
-                    break;
+                    _counts[owner]++;
+                }
+
+                bool shown = CrowdPlayerVisibility.UnitShown(session, viewer, i, _fogHide);
+                if (!session.World.Has<PresentationHidden>(entity))
+                {
+                    session.World.Add(entity, new PresentationHidden { Hidden = !shown });
+                }
+                else
+                {
+                    ref PresentationHidden hidden = ref session.World.Get<PresentationHidden>(entity);
+                    hidden.Hidden = !shown;
+                }
+
+                if (shown && _sceneKind != 0 && owner == _markPlayer)
+                {
+                    DrawEnemyMark(session, routes, i);
+                }
+
+                if (latest == null)
+                {
+                    continue;
+                }
+
+                var state = session.World.Get<CrowdSimulationUnitState>(entity);
+                if (!session.Groups.TryGet(state.GroupId, out CrowdNavGroupSet.Group group))
+                {
+                    continue;
+                }
+
+                byte unitState = state.State;
+                for (int n = 1; n < recent; n++)
+                {
+                    if (group.OrderId == _notices[n].Id)
+                    {
+                        CountNotice(ref _notices[n], group.Planning, unitState);
+                        break;
+                    }
+                }
+
+                if (group.OrderId != latest.Id)
+                {
+                    continue;
+                }
+
+                CountNotice(ref _notices[0], group.Planning, unitState);
+                if (group.Planning && unitState != (byte)CrowdUnitState.Arrived)
+                {
+                    planning++;
+                }
+                else if (unitState == (byte)CrowdUnitState.Moving || unitState == (byte)CrowdUnitState.Traversing)
+                {
+                    moving++;
+                }
+                else if (unitState == (byte)CrowdUnitState.Arrived)
+                {
+                    arrived++;
+                }
+                else
+                {
+                    other++;
                 }
             }
 
-            if (group.OrderId != latest.Id)
-            {
-                continue;
-            }
-
-            CountNotice(ref _notices[0], group.Planning, unitState);
-            if (group.Planning && unitState != (byte)CrowdUnitState.Arrived)
-            {
-                planning++;
-            }
-            else if (unitState == (byte)CrowdUnitState.Moving || unitState == (byte)CrowdUnitState.Traversing)
-            {
-                moving++;
-            }
-            else if (unitState == (byte)CrowdUnitState.Arrived)
-            {
-                arrived++;
-            }
-            else
-            {
-                other++;
-            }
+            _planning = planning;
+            _moving = moving;
+            _arrived = arrived;
+            _other = other;
+            _card = CrowdCommandStatusCard.Classify(planning, moving, arrived, other);
+            _latestShapeId = latest?.ShapeId;
+            _latestMode = latest?.Mode;
+            _noticeCount = recent;
+            _scanSession = session;
+            _scanTick = session.TickCount;
+            _scanStateRevision = session.StateRevision;
+            _scanSpawnSeq = session.SpawnSeq;
+            _scanUnitCount = units;
+            _scanViewer = viewer;
+            _scanFogHide = _fogHide;
+            _scanPlayer = _player;
+            _scanOrderCount = orderCount;
+            _scanLatestOrderId = latestOrderId;
+            _scanHasFog = hasFog;
+            _scanFogVisibilityRevision = fogVisibilityRevision;
+            _scanRecentOrderStateHash = recentOrderStateHash;
         }
 
         NoteRipple(session);
@@ -685,14 +764,6 @@ internal sealed class CrowdPlayerViewHost
             DrawOrderFeedback(session, routes, viewer, leader, goal, unfinished);
         }
 
-        _planning = planning;
-        _moving = moving;
-        _arrived = arrived;
-        _other = other;
-        _card = CrowdCommandStatusCard.Classify(planning, moving, arrived, other);
-        _latestShapeId = latest?.ShapeId;
-        _latestMode = latest?.Mode;
-        _noticeCount = recent;
         Array.Clear(_recent);
     }
 
@@ -703,6 +774,28 @@ internal sealed class CrowdPlayerViewHost
         else if (unitState == (byte)CrowdUnitState.Moving || unitState == (byte)CrowdUnitState.Traversing) notice.Moving++;
         else if (unitState == (byte)CrowdUnitState.Arrived) notice.Arrived++;
         else if (unitState == (byte)CrowdUnitState.Unreachable) notice.Unreachable++;
+    }
+
+    private int ComputeRecentOrderStateHash(CrowdSimSession session, int recent)
+    {
+        int hash = recent;
+        for (int idx = 0; idx < recent; idx++)
+        {
+            CrowdOrder order = _recent[idx]!;
+            hash = unchecked((hash * 397) ^ order.Id);
+            hash = unchecked((hash * 397) ^ (int)order.Mode);
+            var orderGroups = order.Groups;
+            for (int gIdx = 0; gIdx < orderGroups.Count; gIdx++)
+            {
+                if (session.Groups.TryGet(orderGroups[gIdx].GroupId, out CrowdNavGroupSet.Group group))
+                {
+                    hash = unchecked((hash * 397) ^ (group.Planning ? 1 : 0));
+                    hash = unchecked((hash * 397) ^ group.Goal);
+                }
+            }
+        }
+
+        return hash;
     }
 
     /// <summary>把玩家指令号最大的几条按从新到旧写进 <paramref name="into"/>，返回条数。</summary>
@@ -820,7 +913,7 @@ internal sealed class CrowdPlayerViewHost
         }
     }
 
-    private void SubmitFormation(CrowdSimSession session, S4DeployDemoRuntime demo)
+    private void SubmitFormation(CrowdSimSession session, CrowdSandboxRuntime demo)
     {
         CrowdFormationDrag.FromLine(_formX0, _formY0, _formX1, _formY1, out float midX, out float midY, out int widthCm, out float faceX, out float faceY);
         if (widthCm < 1)
@@ -911,7 +1004,7 @@ internal sealed class CrowdPlayerViewHost
         _player = next;
     }
 
-    private void LaunchOutside(CrowdSimSession session, S4DeployDemoRuntime demo)
+    private void LaunchOutside(CrowdSimSession session, CrowdSandboxRuntime demo)
     {
         CrowdFogCheckScene scene = RequireScene();
         EnqueueKill(session, demo);
@@ -932,7 +1025,7 @@ internal sealed class CrowdPlayerViewHost
         _fogHide = true;
     }
 
-    private void LaunchBehind(CrowdSimSession session, S4DeployDemoRuntime demo)
+    private void LaunchBehind(CrowdSimSession session, CrowdSandboxRuntime demo)
     {
         CrowdFogCheckScene scene = RequireScene();
         var fog = session.Fog ?? throw new InvalidOperationException("墙后核对需要迷雾。");
@@ -1083,7 +1176,7 @@ internal sealed class CrowdPlayerViewHost
         radiusCm = (double)whole < reach ? whole + 1 : whole;
     }
 
-    private void EnqueueKill(CrowdSimSession session, S4DeployDemoRuntime demo)
+    private void EnqueueKill(CrowdSimSession session, CrowdSandboxRuntime demo)
     {
         BoardDisc(session, out int xCm, out int yCm, out int radiusCm);
         demo.EnqueueCommand(new CrowdSimCommand
@@ -1097,7 +1190,7 @@ internal sealed class CrowdPlayerViewHost
         });
     }
 
-    private static void EnqueueCluster(CrowdSimSession session, S4DeployDemoRuntime demo, CrowdFogCheckScene scene, int player, int xCm, int yCm, int spacingCm)
+    private static void EnqueueCluster(CrowdSimSession session, CrowdSandboxRuntime demo, CrowdFogCheckScene scene, int player, int xCm, int yCm, int spacingCm)
     {
         var (unitType, rIdx) = CrowdDeployment.LocateTemplate(session.Config, scene.Template);
         int count = scene.SpawnCount;
@@ -1108,7 +1201,7 @@ internal sealed class CrowdPlayerViewHost
         }
     }
 
-    private static void EnqueueSpawn(S4DeployDemoRuntime demo, int player, int xCm, int yCm, int count, int unitType, int rIdx)
+    private static void EnqueueSpawn(CrowdSandboxRuntime demo, int player, int xCm, int yCm, int count, int unitType, int rIdx)
     {
         demo.EnqueueCommand(new CrowdSimCommand
         {

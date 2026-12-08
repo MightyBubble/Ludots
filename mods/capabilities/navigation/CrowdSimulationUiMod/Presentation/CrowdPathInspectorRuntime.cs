@@ -16,16 +16,18 @@ using Ludots.Core.Navigation.NavMesh.Config;
 using Ludots.Core.Scripting;
 using Ludots.Core.Presentation.Terrain;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
-/// S3 两点路径演示运行时(spec 演示契约):左键点起点、右键点终点,路线与方向图
+/// 两点路径检验运行时:左键点起点、右键点终点,路线与方向图
 /// 经完整服务契约生效——请求于 requestTick 发出,生效帧 = requestTick + latencyTicks,
 /// 没算完仿真原地等待。按键:Q 巡回代理体型(移动类型 × 净空)、T 巡回后台线程
 /// 1/2/4。G 把 TestDelayPerJob 设为 400ms。生效帧上 AwaitDue 阻塞调用方。
 /// 输入系统和仿真 tick 都在 PostMovement，没有单独的呈现线程；这一等会挡住这一帧。
 /// </summary>
-public sealed class S3PathDemoRuntime : IDisposable
+public sealed class CrowdPathInspectorRuntime : IDisposable
 {
     public required CrowdSimulationRuntimeConfig Config { get; init; }
     public required IReadOnlyList<NavContext> Contexts { get; init; }
@@ -60,19 +62,19 @@ public sealed class S3PathDemoRuntime : IDisposable
     private readonly object _inputGate = new();
     private readonly Queue<Action> _inputQueue = new();
 
-    public static S3PathDemoRuntime Load(GameEngine engine, CrowdSimulationConfig configDto, MapConfig map, string truthAsset, TimeSpan planTimeout)
+    public static CrowdPathInspectorRuntime Load(GameEngine engine, CrowdSimulationConfig configDto, MapConfig map, string truthAsset, TimeSpan planTimeout)
     {
         var agentProfiles = engine.GetService(CoreServiceKeys.AgentProfiles)
-            ?? throw new InvalidOperationException("S3 路径演示需要 AgentProfiles 服务。");
+            ?? throw new InvalidOperationException("路径检验视图需要 AgentProfiles 服务。");
         var navmesh = new NavMeshBakeConfigLoader(engine.ConfigPipeline, agentProfiles)
             .Load(engine.ConfigCatalog, engine.ConfigConflictReport);
         var traversal = CrowdTraversalConfig.Load(engine.ConfigPipeline, engine.ConfigCatalog, engine.ConfigConflictReport);
         var templateFacts = CrowdUnitTemplateFacts.FromTemplates(engine.MapLoader.TemplateRegistry.GetAll());
         int fixedHz = (int)MathF.Round(1f / Time.FixedDeltaTime);
         var teamRelations = engine.GetService(CoreServiceKeys.TeamRelationQuery)
-            ?? throw new InvalidOperationException("S3 路径演示需要 TeamRelationQuery。");
+            ?? throw new InvalidOperationException("路径检验视图需要 TeamRelationQuery。");
         var players = engine.GetService(CoreServiceKeys.PlayerEntityLookup)
-            ?? throw new InvalidOperationException("S3 路径演示需要 PlayerEntityLookup。");
+            ?? throw new InvalidOperationException("路径检验视图需要 PlayerEntityLookup。");
         var projected = CrowdPairRulesProjection.Project(configDto, map, teamRelations, players, engine.World);
         var runtime = CrowdSimulationConfigLoader.Load(
             configDto, map, agentProfiles, navmesh, traversal, templateFacts, fixedHz, projected.Rules);
@@ -129,7 +131,7 @@ public sealed class S3PathDemoRuntime : IDisposable
         var truth = JsonNode.Parse(CrowdSimulationRuntime.OpenAsset(engine, truthAsset))!;
         var firstPair = truth["pairs"]!.AsArray()[0]!;
         var navs = contexts.ToDictionary(n => n.Id);
-        return new S3PathDemoRuntime
+        return new CrowdPathInspectorRuntime
         {
             Config = runtime,
             Contexts = contexts,
@@ -216,11 +218,11 @@ public sealed class S3PathDemoRuntime : IDisposable
 }
 
 /// <summary>固定步进仿真驱动(一帧一 tick,步频跟引擎 FixedHz)。</summary>
-public sealed class S3PathDemoSimulationSystem : Arch.System.ISystem<float>
+public sealed class CrowdPathInspectorSimulationSystem : Arch.System.ISystem<float>
 {
-    private readonly S3PathDemoRuntime _runtime;
+    private readonly CrowdPathInspectorRuntime _runtime;
 
-    public S3PathDemoSimulationSystem(S3PathDemoRuntime runtime) => _runtime = runtime;
+    public CrowdPathInspectorSimulationSystem(CrowdPathInspectorRuntime runtime) => _runtime = runtime;
 
     public void Initialize() { }
     public void BeforeUpdate(in float t) { }

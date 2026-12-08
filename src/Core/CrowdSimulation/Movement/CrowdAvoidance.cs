@@ -127,6 +127,8 @@ public static class CrowdAvoidance
                 int nearby = hash2.RingCount[rc + hash2.ItemRing[kk]];
                 Fix64 sx = Fix64.Zero, sy = Fix64.Zero;
                 int scanned = 0, contacts = 0;
+                Fix64 lim = ri + reach;
+                Fix64 lim2 = lim * lim;
                 for (int o = 0; o < nearby && scanned < k.MaxScan && contacts < k.MaxNeighbors; o++)
                 {
                     int pos = solo + o, neighborEnd = hash2.NeighborEnd[pos];
@@ -137,8 +139,7 @@ public static class CrowdAvoidance
                         Fix64 x0 = nx * cellCm, y0 = ny * cellCm;
                         Fix64 ex = xi < x0 ? x0 - xi : xi > x0 + cellCm ? xi - x0 - cellCm : Fix64.Zero;
                         Fix64 ey = yi < y0 ? y0 - yi : yi > y0 + cellCm ? yi - y0 - cellCm : Fix64.Zero;
-                        Fix64 lim = ri + reach;
-                        if (ex * ex + ey * ey >= lim * lim) continue;
+                        if (ex * ex + ey * ey >= lim2) continue;
                     }
 
                     for (int q = hash2.NeighborStart[pos]; q < neighborEnd && scanned < k.MaxScan && contacts < k.MaxNeighbors; q++)

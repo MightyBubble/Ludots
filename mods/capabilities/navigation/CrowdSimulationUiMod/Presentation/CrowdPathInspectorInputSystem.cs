@@ -4,18 +4,20 @@ using Ludots.Core.Engine;
 using Ludots.Core.Input.Runtime;
 using Ludots.Core.Scripting;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
-/// S3 交互:动作边沿只入队,路径服务在随后的仿真 tick 消费。
+/// 两点路径检验交互:动作边沿只入队,路径服务在随后的仿真 tick 消费。
 /// </summary>
-internal sealed class S3PathInputSystem : ISystem<float>
+internal sealed class CrowdPathInspectorInputSystem : ISystem<float>
 {
     private readonly GameEngine _engine;
-    private readonly S3PathDemoRuntime _runtime;
+    private readonly CrowdPathInspectorRuntime _runtime;
     private readonly CrowdPathBindings _bindings;
 
-    public S3PathInputSystem(GameEngine engine, S3PathDemoRuntime runtime, CrowdPathBindings bindings)
+    public CrowdPathInspectorInputSystem(GameEngine engine, CrowdPathInspectorRuntime runtime, CrowdPathBindings bindings)
     {
         _engine = engine;
         _runtime = runtime;

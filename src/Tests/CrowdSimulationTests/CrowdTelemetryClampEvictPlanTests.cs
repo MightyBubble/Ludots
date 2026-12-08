@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Text.Json.Nodes;
 using Arch.Core;
 using Ludots.Core.CrowdSimulation.Config;
@@ -128,11 +129,11 @@ public sealed class CrowdTelemetryClampEvictPlanTests
                 },
             },
         };
-        var demo = new S4DeployDemoRuntime(engine);
+        var demo = new CrowdSandboxRuntime(engine);
         demo.UseViewLabels(presentation.ViewLabels);
         demo.UsePalette(new[]
         {
-            new S4DeployDemoRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, 14000, 0, 0, "t"),
+            new CrowdSandboxRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, 14000, 0, 0, "t"),
         });
         return new CrowdHudFeed(demo, presentation, () => session, () => null, null);
     }

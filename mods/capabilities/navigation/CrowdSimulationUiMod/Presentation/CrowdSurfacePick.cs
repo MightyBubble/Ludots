@@ -5,7 +5,9 @@ using Ludots.Core.Presentation.Terrain;
 using Ludots.Core.Scripting;
 using Ludots.Platform.Abstractions;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 群体演示的地表拾取:指针位置走已绑定的 PointerPos 动作,射线走 ScreenRayProvider 与高度图。

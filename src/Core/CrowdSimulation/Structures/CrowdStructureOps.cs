@@ -389,13 +389,17 @@ public static class CrowdStructureOps
                 // 下限 1e-3 米 = 0.1 厘米;Fix64 raw = 0.1 × 2^32 ≈ 429496730,有依据取整
                 kin.LinkLengthCm = Fix64.Max(Fix64.FromRaw(429496730), len);
                 sim.World.Set(entity, kin);
+                kernel.Kins[i] = kin;
             }
             else
             {
-                sim.World.Set(entity, new Components.WorldPositionCm { Value = new Fix64Vec2(x, y) });
-                kin.RestCm = new Fix64Vec2(x, y);
+                var evictedPos = new Fix64Vec2(x, y);
+                sim.World.Set(entity, new Components.WorldPositionCm { Value = evictedPos });
+                kin.RestCm = evictedPos;
                 kin.Velocity = Fix64Vec2.Zero;
                 sim.World.Set(entity, kin);
+                kernel.Positions[i] = evictedPos;
+                kernel.Kins[i] = kin;
             }
 
             kernel.Calm[i] = 0;
@@ -404,6 +408,7 @@ public static class CrowdStructureOps
 
         sim.EvictStuck = stuck;
         if (stuck > 0) sim.Telemetry.MarkEvictStuck(stuck);
+        if (moved > 0) sim.MarkStateMutated();
         return moved;
     }
 

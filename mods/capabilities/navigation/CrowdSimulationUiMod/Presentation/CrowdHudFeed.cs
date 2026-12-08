@@ -3,7 +3,9 @@ using Ludots.Core.CrowdSimulation.Runtime;
 using Ludots.Core.CrowdSimulation.Structures;
 using Ludots.Core.CrowdSimulation.Units;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 群体演示 HUD 的只读数据口。界面在自己的节奏上调 Read*，这里只拷贝现成状态，不排版、不缓存文本。
@@ -11,8 +13,8 @@ namespace Ludots.Core.CrowdSimulation.Presentation;
 /// </summary>
 public sealed class CrowdHudFeed
 {
-    private readonly S3PathDemoRuntime? _path;
-    private readonly S4DeployDemoRuntime? _deploy;
+    private readonly CrowdPathInspectorRuntime? _path;
+    private readonly CrowdSandboxRuntime? _deploy;
     private readonly Func<CrowdSimSession?> _session;
     private readonly Func<CrowdSimulationRuntime?> _runtime;
     private readonly Func<int>? _localSeatScope;
@@ -26,7 +28,7 @@ public sealed class CrowdHudFeed
     private CrowdHudCatalog? _catalog;
 
     internal CrowdHudFeed(
-        S3PathDemoRuntime path,
+        CrowdPathInspectorRuntime path,
         CrowdPresentationConfig presentation,
         Func<CrowdSimSession?> session,
         Func<CrowdSimulationRuntime?> runtime)
@@ -39,7 +41,7 @@ public sealed class CrowdHudFeed
     }
 
     internal CrowdHudFeed(
-        S4DeployDemoRuntime deploy,
+        CrowdSandboxRuntime deploy,
         CrowdPresentationConfig presentation,
         Func<CrowdSimSession?> session,
         Func<CrowdSimulationRuntime?> runtime,
@@ -124,7 +126,7 @@ public sealed class CrowdHudFeed
 
     public bool ReadDeploy(ref CrowdDeployHud hud)
     {
-        S4DeployDemoRuntime? demo = _deploy;
+        CrowdSandboxRuntime? demo = _deploy;
         if (demo == null) return false;
         DeployReads++;
         CrowdSimSession? session = _session();
@@ -146,7 +148,7 @@ public sealed class CrowdHudFeed
 
         hud.SessionActive = session != null;
         hud.Expanded = session != null && demo.TelemetryExpanded;
-        hud.PendingNav = session != null && S4DeployDemoPresentationSystem.NavVariantPending(session, demo.ViewMode);
+        hud.PendingNav = session != null && CrowdSandboxPresentationSystem.NavVariantPending(session, demo.ViewMode);
         if (session != null)
         {
             var telemetry = session.Telemetry;

@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System;
 using System.IO;
 using System.Linq;
@@ -401,7 +402,7 @@ public class CrowdTelemetryPanelTests
     private static CrowdHudTestHost Mounted(out CrowdHudPage page)
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         feed.UseDebugView(CrowdHudSamplingTests.ShippedDebugView());
         var ui = new CrowdHudTestHost();
         ui.Frame(feed);

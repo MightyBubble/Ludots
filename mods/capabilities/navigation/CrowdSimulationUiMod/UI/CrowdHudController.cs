@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Numerics;
+using CrowdSimulationUiMod.Presentation;
 using Ludots.Core.CrowdSimulation.Presentation;
 using Ludots.Core.Engine;
 using Ludots.Core.Presentation.Camera;
@@ -24,6 +25,7 @@ internal sealed class CrowdHudController
     private readonly CrowdHudSettings _settings;
     private readonly string _html;
     private readonly string _css;
+    private readonly CrowdMapPresentationHost? _presentationHost;
 
     private CrowdHudPage? _page;
     private IUiSurfaceHost? _host;
@@ -32,11 +34,12 @@ internal sealed class CrowdHudController
     private CrowdHudActionSink? _sink;
     private double _composeMs = double.NaN;
 
-    public CrowdHudController(CrowdHudSettings settings, string html, string css)
+    public CrowdHudController(CrowdHudSettings settings, string html, string css, CrowdMapPresentationHost? presentationHost = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _html = string.IsNullOrWhiteSpace(html) ? throw new ArgumentException("hud.html 为空。", nameof(html)) : html;
         _css = css ?? throw new ArgumentNullException(nameof(css));
+        _presentationHost = presentationHost;
     }
 
     public bool Mounted => _lease.IsValid;
@@ -51,8 +54,7 @@ internal sealed class CrowdHudController
     public void Tick(GameEngine engine)
     {
         ArgumentNullException.ThrowIfNull(engine);
-        CrowdHudFeed? feed = engine.TryGetService(CoreServiceKeys.CrowdSimulationRuntime, out var runtime) ? runtime?.HudFeed : null;
-        Tick(engine, feed, Stopwatch.GetTimestamp());
+        Tick(engine, _presentationHost?.HudFeed, Stopwatch.GetTimestamp());
     }
 
     /// <param name="now"><see cref="Stopwatch.GetTimestamp"/> 刻度。</param>

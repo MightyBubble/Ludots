@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Arch.Core;
 using Ludots.Core.Diagnostics;
@@ -78,6 +79,9 @@ public sealed class CrowdMovementKernel
     internal CrowdMotorFrame MotorFrame;
     private IndexRangeJob[] _rangeJobs = Array.Empty<IndexRangeJob>();
     private JobHandle[] _rangeHandles = Array.Empty<JobHandle>();
+    private Chunk[] _chunkScratch = Array.Empty<Chunk>();
+    private ChunkCopyJob[] _chunkCopyJobs = Array.Empty<ChunkCopyJob>();
+    private JobHandle[] _chunkCopyHandles = Array.Empty<JobHandle>();
 
     // avoidHz 相对子步频率降频。rateHz 大于步进频率则抛错。
     public required int Stride { get; set; }
@@ -216,9 +220,22 @@ public sealed class CrowdMovementKernel
         var playerIndex = session.Config.PairRules.IndexByPlayerId;
         var states = States; var kins = Kins; var positions = Positions; var radii = Radii;
         var speeds = Speeds; var push = PushPriorities; var playerIdx = PlayerIdx;
-        int seen = 0;
-        foreach (ref var chunk in world.Query(in _unitColumns))
+        int chunkCount = CollectUnitChunks(world);
+        int workers = ResolveConfiguredWorkers(session);
+        if (workers > 1 && chunkCount >= 4 && Arch.Core.World.SharedJobScheduler is { IsMainThread: true } scheduler)
         {
+            int parallelSeen = ExecuteChunkCopyParallel(scheduler, workers, chunkCount, isGather: true, n);
+            if (parallelSeen != n)
+            {
+                throw new InvalidOperationException($"chunk 收拢到 {parallelSeen} 个单位，稠密表有 {n} 个。");
+            }
+        }
+        else
+        {
+        int seen = 0;
+        for (int ci = 0; ci < chunkCount; ci++)
+        {
+            ref Chunk chunk = ref _chunkScratch[ci];
             var stateSpan = chunk.GetSpan<CrowdSimulation.Units.CrowdSimulationUnitState>();
             var kinSpan = chunk.GetSpan<CrowdSimulation.Units.CrowdSimulationKinematics>();
             var posSpan = chunk.GetSpan<Ludots.Core.Components.WorldPositionCm>();
@@ -248,6 +265,7 @@ public sealed class CrowdMovementKernel
         if (seen != n)
         {
             throw new InvalidOperationException($"chunk 收拢到 {seen} 个单位，稠密表有 {n} 个。");
+        }
         }
 
         int gm = session.Groups.Groups.Count;
@@ -302,9 +320,22 @@ public sealed class CrowdMovementKernel
             }
         }
 
-        int seen = 0;
-        foreach (ref var chunk in world.Query(in _unitColumns))
+        int chunkCount = CollectUnitChunks(world);
+        int workers = ResolveConfiguredWorkers(Session);
+        if (workers > 1 && chunkCount >= 4 && Arch.Core.World.SharedJobScheduler is { IsMainThread: true } scheduler)
         {
+            int parallelSeen = ExecuteChunkCopyParallel(scheduler, workers, chunkCount, isGather: false, n);
+            if (parallelSeen != n)
+            {
+                throw new InvalidOperationException($"chunk 写回到 {parallelSeen} 个单位，稠密表有 {n} 个。");
+            }
+        }
+        else
+        {
+        int seen = 0;
+        for (int ci = 0; ci < chunkCount; ci++)
+        {
+            ref Chunk chunk = ref _chunkScratch[ci];
             var stateSpan = chunk.GetSpan<CrowdSimulation.Units.CrowdSimulationUnitState>();
             var kinSpan = chunk.GetSpan<CrowdSimulation.Units.CrowdSimulationKinematics>();
             var posSpan = chunk.GetSpan<Ludots.Core.Components.WorldPositionCm>();
@@ -327,6 +358,7 @@ public sealed class CrowdMovementKernel
         if (seen != n)
         {
             throw new InvalidOperationException($"chunk 写回到 {seen} 个单位，稠密表有 {n} 个。");
+        }
         }
 
         ContactSum = contacts;
@@ -546,6 +578,169 @@ public sealed class CrowdMovementKernel
         public void Execute() => Kernel.ExecuteRange(Phase, Start, End, Step, Dt);
     }
 
+    private int ResolveConfiguredWorkers(CrowdSimSession session)
+    {
+        int configured = session.Config.Sim.ParallelWorkerCount;
+        return configured <= 1 ? 1 : Math.Min(configured, Math.Max(1, Environment.ProcessorCount));
+    }
+
+    private int CollectUnitChunks(Arch.Core.World world)
+    {
+        const int InitialChunkScratchCapacity = 128;
+        int count = 0;
+        foreach (ref var chunk in world.Query(in _unitColumns))
+        {
+            if (count >= _chunkScratch.Length)
+            {
+                Array.Resize(ref _chunkScratch, Math.Max(InitialChunkScratchCapacity, _chunkScratch.Length * 2));
+            }
+            _chunkScratch[count++] = chunk;
+        }
+        return count;
+    }
+
+    private int ExecuteChunkCopyParallel(JobScheduler scheduler, int maxWorkers, int chunkCount, bool isGather, int unitCount)
+    {
+        int workers = Math.Min(maxWorkers, chunkCount);
+        if (_chunkCopyJobs.Length < workers)
+        {
+            var jobs = new ChunkCopyJob[workers];
+            for (int i = 0; i < _chunkCopyJobs.Length; i++) jobs[i] = _chunkCopyJobs[i];
+            for (int i = _chunkCopyJobs.Length; i < workers; i++) jobs[i] = new ChunkCopyJob();
+            _chunkCopyJobs = jobs;
+            _chunkCopyHandles = new JobHandle[workers];
+        }
+
+        int baseLen = chunkCount / workers;
+        int rem = chunkCount % workers;
+        int start = 0;
+        for (int w = 0; w < workers; w++)
+        {
+            int len = baseLen + (w < rem ? 1 : 0);
+            var job = _chunkCopyJobs[w];
+            job.Kernel = this;
+            job.StartChunk = start;
+            job.EndChunk = start + len;
+            job.IsGather = isGather;
+            job.UnitCount = unitCount;
+            job.Seen = 0;
+            job.Error = null;
+            _chunkCopyHandles[w] = scheduler.Schedule(job);
+            start += len;
+        }
+
+        scheduler.Flush();
+        int totalSeen = 0;
+        Exception? firstError = null;
+        for (int w = 0; w < workers; w++)
+        {
+            _chunkCopyHandles[w].Complete();
+            totalSeen += _chunkCopyJobs[w].Seen;
+            firstError ??= _chunkCopyJobs[w].Error;
+        }
+
+        if (firstError != null)
+        {
+            throw firstError;
+        }
+
+        return totalSeen;
+    }
+
+    private void ExecuteChunkCopyRange(ChunkCopyJob job)
+    {
+        var units = Session.Units;
+        int n = job.UnitCount;
+        int seen = 0;
+        try
+        {
+            if (job.IsGather)
+            {
+                var playerIndex = Session.Config.PairRules.IndexByPlayerId;
+                var states = States; var kins = Kins; var positions = Positions; var radii = Radii;
+                var speeds = Speeds; var push = PushPriorities; var playerIdx = PlayerIdx;
+                for (int ci = job.StartChunk; ci < job.EndChunk; ci++)
+                {
+                    ref Chunk chunk = ref _chunkScratch[ci];
+                    int count = chunk.Count;
+                    ref Entity entityFirst = ref chunk.Entity(0);
+                    var stateSpan = chunk.GetSpan<CrowdSimulation.Units.CrowdSimulationUnitState>();
+                    var kinSpan = chunk.GetSpan<CrowdSimulation.Units.CrowdSimulationKinematics>();
+                    var posSpan = chunk.GetSpan<Ludots.Core.Components.WorldPositionCm>();
+                    var agentSpan = chunk.GetSpan<CrowdSimulationAgent>();
+                    var ownerSpan = chunk.GetSpan<Ludots.Core.Gameplay.Components.PlayerOwner>();
+                    for (int index = 0; index < count; index++)
+                    {
+                        Entity entity = Unsafe.Add(ref entityFirst, index);
+                        int slot = stateSpan[index].Slot;
+                        int dense = units.DenseOfSlot(slot);
+                        if ((uint)dense >= (uint)n || units.EntityAt(dense) != entity)
+                        {
+                            throw new InvalidOperationException($"单位槽位 {slot} 映到稠密下标 {dense}（实体 {entity}）与注册表不一致，本 tick 单位数 {n}。");
+                        }
+
+                        states[dense] = stateSpan[index];
+                        kins[dense] = kinSpan[index];
+                        positions[dense] = posSpan[index].Value;
+                        var agent = agentSpan[index];
+                        speeds[dense] = agent.SpeedCmPerSec;
+                        radii[dense] = agent.PersonalRadiusCm;
+                        push[dense] = agent.PushPriority;
+                        playerIdx[dense] = playerIndex[ownerSpan[index].PlayerId];
+                        seen++;
+                    }
+                }
+            }
+            else
+            {
+                var states = States; var kins = Kins; var positions = Positions;
+                for (int ci = job.StartChunk; ci < job.EndChunk; ci++)
+                {
+                    ref Chunk chunk = ref _chunkScratch[ci];
+                    int count = chunk.Count;
+                    ref Entity entityFirst = ref chunk.Entity(0);
+                    var stateSpan = chunk.GetSpan<CrowdSimulation.Units.CrowdSimulationUnitState>();
+                    var kinSpan = chunk.GetSpan<CrowdSimulation.Units.CrowdSimulationKinematics>();
+                    var posSpan = chunk.GetSpan<Ludots.Core.Components.WorldPositionCm>();
+                    for (int index = 0; index < count; index++)
+                    {
+                        Entity entity = Unsafe.Add(ref entityFirst, index);
+                        int slot = stateSpan[index].Slot;
+                        int dense = units.DenseOfSlot(slot);
+                        if ((uint)dense >= (uint)n || units.EntityAt(dense) != entity)
+                        {
+                            throw new InvalidOperationException($"单位槽位 {slot} 映到稠密下标 {dense}（实体 {entity}）与注册表不一致，本 tick 单位数 {n}。");
+                        }
+
+                        posSpan[index].Value = positions[dense];
+                        stateSpan[index] = states[dense];
+                        kinSpan[index] = kins[dense];
+                        seen++;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            job.Error = ex;
+        }
+
+        job.Seen = seen;
+    }
+
+    private sealed class ChunkCopyJob : IJob
+    {
+        public CrowdMovementKernel Kernel = null!;
+        public int StartChunk;
+        public int EndChunk;
+        public bool IsGather;
+        public int UnitCount;
+        public int Seen;
+        public Exception? Error;
+
+        public void Execute() => Kernel.ExecuteChunkCopyRange(this);
+    }
+
     /// <summary>分离求解的缓冲面(容量按单位上限;Awake 按占格数,构造时定尺寸)。</summary>
     public void EnsureAvoidanceCapacity(int unitCapacity)
     {
@@ -596,7 +791,7 @@ public sealed class CrowdMovementKernel
     /// 无移动快路径在哈希内部)。</summary>
     public void RebuildHash()
     {
-        Hash.Build(Positions, Radii, Session.Units.Count);
+        Hash.Build(Positions, Radii, Session.Units.Count, Session.Config.Sim.ParallelWorkerCount);
     }
 
     /// <summary>Step 只做领队 → 意图 → 马达。分离求解由会话在 Step 之前调用。</summary>

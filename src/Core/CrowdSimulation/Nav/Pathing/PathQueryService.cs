@@ -51,7 +51,7 @@ public sealed class PathServiceFaultException : InvalidOperationException
 }
 
 /// <summary>路径服务累计读数。没有答复或没有工人样本的耗时是 NaN。</summary>
-internal readonly struct PathServiceStats
+public readonly struct PathServiceStats
 {
     public long Requests { get; init; }
     public long Replies { get; init; }
@@ -78,6 +78,8 @@ internal readonly struct PathServiceStats
 /// </summary>
 public sealed class PathQueryService : IDisposable
 {
+    private const int InitialFlowPoolPrewarmCount = 8;
+
     private readonly IReadOnlyDictionary<int, NavContext> _navs;
     /// <summary>认知变体号(≥ BeliefStride)的解析器;null = 纯真相会话。</summary>
     private readonly Func<int, NavContext>? _variantResolver;
@@ -401,16 +403,18 @@ public sealed class PathQueryService : IDisposable
         _pools.Add(pool);
         int navTilesPerSide = _config.NavCellsPerSide / _config.Hpa.NavCellsPerTile;
         int tileCount = navTilesPerSide * navTilesPerSide;
+        int prewarmCount = Math.Min(flowCapacity, InitialFlowPoolPrewarmCount);
         // 边取边还必须先攒齐。否则下一次 Take 拿回刚还的那一份，池里永远只有一块。
-        var flowStock = new FlowField[flowCapacity];
-        for (int i = 0; i < flowCapacity; i++)
+        // 启动期只预热少量流场避免单 worker 过度预分配，实际需要更多时按需分配并回收到 flowCapacity 上限。
+        var flowStock = new FlowField[prewarmCount];
+        for (int i = 0; i < prewarmCount; i++)
         {
             flowStock[i] = pool.Take();
             flowStock[i].LkBuf ??= new int[pool.BaseCellCount];
             flowStock[i].MaskBuf ??= new byte[tileCount];
         }
 
-        for (int i = 0; i < flowCapacity; i++) pool.Give(flowStock[i]);
+        for (int i = 0; i < prewarmCount; i++) pool.Give(flowStock[i]);
         var buffers = new WorkerBuffers(_config.Hpa.NavCellsPerTile * _config.Hpa.NavCellsPerTile);
         buffers.EnsureMasks(tileCount);
         for (int i = 0; i < ReplySlotCapacity(_config); i++)
@@ -913,7 +917,7 @@ public sealed class PathQueryService : IDisposable
         public byte[] Mask = Array.Empty<byte>();
     }
 
-    internal PathServiceStats CopyStats()
+    public PathServiceStats CopyStats()
     {
         long nav = Interlocked.Read(ref _navTicks);
         long hpa = Interlocked.Read(ref _hpaTicks);

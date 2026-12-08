@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -46,12 +47,12 @@ public sealed class S3PathDemoPresentationAllocTests
             engine.Start();
             engine.LoadMap("crowd_simulation_s1337");
 
-            var crowdRuntime = engine.GetService(CoreServiceKeys.CrowdSimulationRuntime)
-                ?? throw new InvalidOperationException("S3 地图聚焦后应有 CrowdSimulationRuntime。");
-            var demo = GetInstanceField<S3PathDemoRuntime>(crowdRuntime, "_pathDemo")
-                ?? throw new InvalidOperationException("S3 路径演示运行时未安装。");
-            var presentation = GetInstanceField<ISystem<float>>(crowdRuntime, "_pathPresentation")
-                ?? throw new InvalidOperationException("S3 路径呈现系统未安装。");
+            var presentationHost = engine.GetService(CoreServiceKeys.CrowdMapPresentationHost) as CrowdMapPresentationHost
+                ?? throw new InvalidOperationException("路径检验宿主未注册。");
+            var demo = GetInstanceField<CrowdPathInspectorRuntime>(presentationHost, "_pathRuntime")
+                ?? throw new InvalidOperationException("路径检验运行时未安装。");
+            var presentation = GetInstanceField<ISystem<float>>(presentationHost, "_pathPresentation")
+                ?? throw new InvalidOperationException("路径检验呈现系统未安装。");
 
             var path = new PathResult
             {
@@ -63,7 +64,7 @@ public sealed class S3PathDemoPresentationAllocTests
                     Fix64.FromInt(30), Fix64.FromInt(40),
                 ],
             };
-            typeof(S3PathDemoRuntime).GetProperty(nameof(S3PathDemoRuntime.Current))!
+            typeof(CrowdPathInspectorRuntime).GetProperty(nameof(CrowdPathInspectorRuntime.Current))!
                 .SetValue(demo, path);
 
             for (int i = 0; i < 32; i++)

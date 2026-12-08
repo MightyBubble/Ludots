@@ -14,7 +14,7 @@ namespace Ludots.Core.CrowdSimulation.Presentation;
 /// CrowdSimulationDebug.json 的严格形状。未知键在装载时拒绝。
 /// 指令载荷留在 <see cref="CrowdDebugScriptEntry.Cmd"/>，由 <c>CrowdSimCommand.Parse</c> 校验。
 /// </summary>
-internal sealed class CrowdSimulationDebugConfig
+public sealed class CrowdSimulationDebugConfig
 {
     public CrowdDebugSession? Session { get; init; }
     public CrowdDebugTools? Tools { get; init; }
@@ -207,7 +207,7 @@ internal sealed class CrowdSimulationDebugConfig
     }
 }
 
-internal sealed class CrowdDebugTools
+public sealed class CrowdDebugTools
 {
     [JsonRequired] public int BoomRadiusCm { get; init; }
     [JsonRequired] public double RingScale { get; init; }
@@ -239,7 +239,7 @@ internal sealed class CrowdDebugTools
     [JsonRequired] public int[] SpeedStepsPermille { get; init; } = Array.Empty<int>();
 }
 
-internal sealed class CrowdDebugFuzz
+public sealed class CrowdDebugFuzz
 {
     [JsonRequired] public int SliceMs { get; init; }
     [JsonRequired] public int OpCount { get; init; }
@@ -284,14 +284,14 @@ internal sealed class CrowdDebugFuzz
     }
 }
 
-internal sealed class CrowdDebugRates
+public sealed class CrowdDebugRates
 {
     [JsonRequired] public double AvoidHzMin { get; init; }
     [JsonRequired] public double AvoidHzMax { get; init; }
     [JsonRequired] public double AvoidStep { get; init; }
 }
 
-internal sealed class CrowdDebugSession
+public sealed class CrowdDebugSession
 {
     public CrowdDebugScriptEntry[]? Script { get; init; }
     public string? ScriptAsset { get; init; }
@@ -300,7 +300,7 @@ internal sealed class CrowdDebugSession
     public bool IncrementalNavVerify { get; init; }
 }
 
-internal sealed class CrowdDebugScriptEntry
+public sealed class CrowdDebugScriptEntry
 {
     [JsonRequired] public int Tick { get; init; }
     [JsonRequired] public JsonObject Cmd { get; init; } = new();

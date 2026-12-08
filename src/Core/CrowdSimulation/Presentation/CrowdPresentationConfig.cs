@@ -7,7 +7,7 @@ using Ludots.Core.Config;
 
 namespace Ludots.Core.CrowdSimulation.Presentation;
 
-internal sealed class CrowdPresentationConfig
+public sealed class CrowdPresentationConfig
 {
     public const string KindPath = "path";
     public const string KindDeploy = "deploy";
@@ -141,7 +141,7 @@ internal sealed class CrowdPresentationConfig
         RequireRgba(deploy.PlacePortal, "deploy.placePortal");
     }
 
-    internal static Vector4 Rgba(CrowdDebugRgba rgba, string path)
+    public static Vector4 Rgba(CrowdDebugRgba rgba, string path)
     {
         RequireRgba(rgba, path);
         return rgba.ToVector4();
@@ -162,18 +162,18 @@ internal sealed class CrowdPresentationConfig
 }
 
 /// <summary>键位说明模板。HUD 面板的布局与样式属于群体界面 mod。</summary>
-internal sealed class CrowdHudConfig
+public sealed class CrowdHudConfig
 {
     [JsonRequired] public string Keys { get; set; } = string.Empty;
 }
 
-internal sealed class CrowdPathPresentation
+public sealed class CrowdPathPresentation
 {
     [JsonRequired] public string TruthAsset { get; set; } = string.Empty;
     [JsonRequired] public CrowdPathActions Actions { get; set; } = new();
 }
 
-internal sealed class CrowdPathActions
+public sealed class CrowdPathActions
 {
     [JsonRequired] public string SetStart { get; set; } = string.Empty;
     [JsonRequired] public string SetGoal { get; set; } = string.Empty;
@@ -183,7 +183,7 @@ internal sealed class CrowdPathActions
     [JsonRequired] public string CycleView { get; set; } = string.Empty;
 }
 
-internal sealed class CrowdDeployPresentation
+public sealed class CrowdDeployPresentation
 {
     [JsonRequired] public CrowdDeployActions Actions { get; set; } = new();
     [JsonRequired] public string BuildActivity { get; set; } = string.Empty;
@@ -204,7 +204,7 @@ internal sealed class CrowdDeployPresentation
     [JsonRequired] public CrowdPaletteSlotDto[] Palette { get; set; } = Array.Empty<CrowdPaletteSlotDto>();
 }
 
-internal sealed class CrowdDeployActions
+public sealed class CrowdDeployActions
 {
     [JsonRequired] public string CycleView { get; set; } = string.Empty;
     [JsonRequired] public string ToggleBuild { get; set; } = string.Empty;
@@ -231,7 +231,7 @@ internal sealed class CrowdDeployActions
 }
 
 /// <summary>面板的一格：<see cref="CrowdStructurePalette"/> 的条目 id 加选择键。</summary>
-internal sealed class CrowdPaletteSlotDto
+public sealed class CrowdPaletteSlotDto
 {
     [JsonRequired] public string Entry { get; set; } = string.Empty;
     [JsonRequired] public string SelectAction { get; set; } = string.Empty;

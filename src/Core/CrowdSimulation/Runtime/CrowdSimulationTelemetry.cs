@@ -165,7 +165,7 @@ public sealed class CrowdSimulationTelemetry
         _phaseFrame = _lastPhaseTicks = _sumPhaseTicks = default;
     }
 
-    internal static double TicksToMs(long ticks) => ticks * 1000d / Stopwatch.Frequency;
+    public static double TicksToMs(long ticks) => ticks * 1000d / Stopwatch.Frequency;
 
     internal void BeginPhaseFrame() => _phaseFrame = default;
 

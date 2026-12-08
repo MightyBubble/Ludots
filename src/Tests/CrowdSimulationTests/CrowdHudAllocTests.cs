@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using CrowdSimulationTests.Presentation;
 using CrowdSimulationUiMod.UI;
 using Ludots.Core.CrowdSimulation.Movement;
@@ -21,7 +22,7 @@ public sealed class CrowdHudAllocTests
     public void ReadDeploy_SteadyState_AllocatesZeroBytes()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = DeployFeed(new CrowdSandboxRuntime(null), () => session);
         var hud = default(CrowdDeployHud);
         Assert.That(feed.ReadDeploy(ref hud), Is.True);
 
@@ -38,7 +39,7 @@ public sealed class CrowdHudAllocTests
     public void UiHud_SteadyState_SamplesWithoutComposeOrAllocation()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = DeployFeed(new CrowdSandboxRuntime(null), () => session);
         using var host = new CrowdHudTestHost();
         host.Frame(feed);
         host.FrameAfterAllPeriods(feed);
@@ -68,7 +69,7 @@ public sealed class CrowdHudAllocTests
         TestDefaults.EnableFog(session);
         using var engine = new GameEngine();
         engine.SetService(CoreServiceKeys.ChunkDebugPanelRuntime, new ChunkDebugPanelRuntime { Visible = true });
-        var demo = new S4DeployDemoRuntime(engine);
+        var demo = new CrowdSandboxRuntime(engine);
         var feed = DeployFeed(demo, () => session);
         using var host = new CrowdHudTestHost(engine);
 
@@ -106,7 +107,7 @@ public sealed class CrowdHudAllocTests
     public void UiHud_TelemetryAlertFlip_MovesValueToAlertSpanWithoutComposeOrAllocation()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = DeployFeed(new CrowdSandboxRuntime(null), () => session);
         var debug = CrowdHudSamplingTests.ShippedDebugView();
         debug.TelemetryPanel = true;
         feed.UseDebugView(debug);
@@ -159,13 +160,13 @@ public sealed class CrowdHudAllocTests
         return GC.GetAllocatedBytesForCurrentThread() - before;
     }
 
-    internal static CrowdHudFeed DeployFeed(S4DeployDemoRuntime demo, Func<CrowdSimSession?> session)
+    internal static CrowdHudFeed DeployFeed(CrowdSandboxRuntime demo, Func<CrowdSimSession?> session)
     {
         var presentation = DeployPresentation();
         demo.UseViewLabels(presentation.ViewLabels);
         demo.UsePalette(new[]
         {
-            new S4DeployDemoRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, 14000, 0, 0, "CrowdSimulation.S4.Template1"),
+            new CrowdSandboxRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, 14000, 0, 0, "CrowdSimulation.S4.Template1"),
         });
         return new CrowdHudFeed(demo, presentation, session, () => null, null);
     }

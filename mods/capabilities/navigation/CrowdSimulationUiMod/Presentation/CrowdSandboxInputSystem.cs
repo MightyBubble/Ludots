@@ -6,21 +6,23 @@ using Ludots.Core.Engine;
 using Ludots.Core.Input.Runtime;
 using Ludots.Core.Scripting;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
-/// S4 交互:动作边沿进演示队列,放置/拆除进群体指令队列。
+/// 沙盒部署交互:动作边沿进沙盒队列,放置/拆除进群体指令队列。
 /// 排在会话步进之前,本 tick 的现场指令在步进前落地。
 /// </summary>
-internal sealed class S4DeployInputSystem : ISystem<float>
+internal sealed class CrowdSandboxInputSystem : ISystem<float>
 {
     private readonly GameEngine _engine;
-    private readonly S4DeployDemoRuntime _demo;
+    private readonly CrowdSandboxRuntime _demo;
     private readonly CrowdDeployBindings _bindings;
     private CrowdDebugViewFrame? _debugView;
     private CrowdPlayerViewHost? _playerView;
 
-    public S4DeployInputSystem(GameEngine engine, S4DeployDemoRuntime demo, CrowdDeployBindings bindings)
+    public CrowdSandboxInputSystem(GameEngine engine, CrowdSandboxRuntime demo, CrowdDeployBindings bindings)
     {
         _engine = engine;
         _demo = demo;

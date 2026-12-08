@@ -172,13 +172,21 @@ public static class CrowdIntents
         Fix64 divHere = (lv != 0 ? nav.UpSpeedDivisor : nav.SpeedDivisor)[cell];
         if (divHere != Fix64.OneValue) spd = spd / (divHere == Fix64.Zero ? Fix64.OneValue : divHere);
 
-        var slot = leader.SlotWorldCm(kin.SlotOffsetCm);
-        Fix64 tx = slot.X, ty = slot.Y;
-        int sc = tx >= Fix64.Zero && ty >= Fix64.Zero && tx < s.WorldSizeCm && ty < s.WorldSizeCm
-            ? CellCoord(ty, s.NavCellSizeCm) * s.NavN + CellCoord(tx, s.NavCellSizeCm)
-            : -1;
-        // 槽位在底层(目标层)才算数;在上层只跟流场
-        bool slotOk = !converge && lv == 0 && sc >= 0 && pass[sc] == 1 && nav.Comp[sc] == g.GoalComp;
+        bool needSlot = !converge || kin.Blend > Fix64.Zero;
+        Fix64 tx = Fix64.Zero, ty = Fix64.Zero;
+        int sc = -1;
+        bool slotOk = false;
+        if (needSlot)
+        {
+            var slot = leader.SlotWorldCm(kin.SlotOffsetCm);
+            tx = slot.X;
+            ty = slot.Y;
+            if (!converge && lv == 0 && tx >= Fix64.Zero && ty >= Fix64.Zero && tx < s.WorldSizeCm && ty < s.WorldSizeCm)
+            {
+                sc = CellCoord(ty, s.NavCellSizeCm) * s.NavN + CellCoord(tx, s.NavCellSizeCm);
+                slotOk = pass[sc] == 1 && nav.Comp[sc] == g.GoalComp;
+            }
+        }
 
         if (!slotOk)
         {
@@ -212,8 +220,9 @@ public static class CrowdIntents
         Fix64 dvx = Fix64.Zero, dvy = Fix64.Zero;
         bool arrived = false;
         Fix64 route = Fix64.FromInt(-1);
-        Fix64 ox2 = tx - px, oy2 = ty - py;
-        Fix64 slotDist = CrowdFix.Hypot(ox2, oy2);
+        Fix64 ox2 = needSlot ? tx - px : Fix64.Zero;
+        Fix64 oy2 = needSlot ? ty - py : Fix64.Zero;
+        Fix64 slotDist = (w > Fix64.Zero || slotOk) ? CrowdFix.Hypot(ox2, oy2) : Fix64.Zero;
         if (w > Fix64.Zero)
         {
             if (leader.Done && w > k.BlendCommitRatio && slotDist < s.ArriveSlot)

@@ -27,7 +27,7 @@ public static class CrowdStructurePalette
     public const string GestureFixedPath = "fixedPath";
     public const string GestureTwoPoint = "twoPoint";
 
-    internal static IReadOnlyDictionary<string, CrowdPaletteEntry> LoadMerged(
+    public static IReadOnlyDictionary<string, CrowdPaletteEntry> LoadMerged(
         ConfigPipeline pipeline,
         ConfigCatalog catalog,
         ConfigConflictReport report)
@@ -43,7 +43,7 @@ public static class CrowdStructurePalette
         return Load(merged);
     }
 
-    internal static IReadOnlyDictionary<string, CrowdPaletteEntry> Load(JsonObject root)
+    public static IReadOnlyDictionary<string, CrowdPaletteEntry> Load(JsonObject root)
     {
         ArgumentNullException.ThrowIfNull(root);
         var entries = new Dictionary<string, CrowdPaletteEntry>(StringComparer.Ordinal);
@@ -72,7 +72,7 @@ public static class CrowdStructurePalette
     }
 
     /// <summary>条目点名的模板必须存在，手势要和模板足迹对得上：square、disc 用 point，path 用 fixedPath 或 twoPoint。</summary>
-    internal static void RequireTemplate(string entryId, CrowdPaletteEntry entry, RuntimeStructuresSection structures)
+    public static void RequireTemplate(string entryId, CrowdPaletteEntry entry, RuntimeStructuresSection structures)
     {
         int index = structures.TemplateIndexOf(entry.TemplateId);
         if (index < 0)
@@ -148,7 +148,7 @@ public static class CrowdStructurePalette
     }
 }
 
-internal sealed record CrowdPaletteEntry(
+public sealed record CrowdPaletteEntry(
     string TemplateId,
     string Label,
     CrowdPlacementGesture Gesture,

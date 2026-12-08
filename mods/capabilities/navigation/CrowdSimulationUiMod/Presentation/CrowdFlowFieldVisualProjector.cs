@@ -7,7 +7,9 @@ using Ludots.Core.Presentation.Fields;
 using Ludots.Core.Presentation.Rendering;
 using Ludots.Platform.Abstractions;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 群体导航流场的呈现源(服务):当前要可视化的流场与它的几何参数。

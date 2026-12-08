@@ -245,7 +245,7 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
     public void NoteLiveCommand()
     {
         SuppressAutoReplay();
-        _deployDemo?.MarkInteractive(Session);
+        ResolvePresentationHost(_engine)?.NoteLiveCommand(Session);
     }
 
     /// <summary>单位半径黑板键(呈现侧 ownerBlackboardFloat 绑定的数据契约,Activate 时注册一次)。</summary>
@@ -259,7 +259,7 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
 
     public bool HoldAtCurrent => _session != null && (_session.PlaybackHeld || _pathReplyPending);
 
-    internal NavHeightField? Heights => _heights;
+    public NavHeightField? Heights => _heights;
 
     internal CrowdPlayerOrderPrefs? OrderPrefs
     {
@@ -284,20 +284,16 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
             Activate(engine, mapId, mapConfig);
         }
 
-        string? presentationKind = PresentationKindName;
-        if (presentationKind == CrowdPresentationConfig.KindPath) InstallPathPresentation(engine, mapConfig);
-        if (presentationKind == CrowdPresentationConfig.KindDeploy) InstallDeployPresentation(engine);
-        InstallTerrainOverlayInput(engine);
+        ResolvePresentationHost(engine)?.Install(engine, this, mapConfig);
         return true;
     }
 
     public bool HandleMapUnloaded(GameEngine engine, MapId mapId)
     {
         ArgumentNullException.ThrowIfNull(engine);
-        bool releasedPath = ReleasePathPresentation(engine, mapId);
-        bool releasedDeploy = ReleaseDeployPresentation(engine, mapId);
+        bool releasedPresentation = ResolvePresentationHost(engine)?.Release(engine, this, mapId) ?? false;
         if (_activeMapId == null || !string.Equals(mapId.Value, _activeMapId, StringComparison.Ordinal))
-            return releasedPath || releasedDeploy;
+            return releasedPresentation;
         Deactivate(engine);
         return true;
     }
@@ -699,7 +695,9 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
 
         _autoReplayAtTick = _debug?.Session?.AutoReplayAtTick ?? -1;
         _autoReplayDone = false;
-        if (_autoReplayAtTick >= 0) _session.DiagnosticDigest = true;
+        bool recordDigest = _autoReplayAtTick >= 0;
+        _session.ComputeDigest = recordDigest;
+        if (recordDigest) _session.DiagnosticDigest = true;
         ReplayStatus = 0;
         ReplayDivergenceTick = -1;
         ReplayDivergenceSection = "";
@@ -739,7 +737,6 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
         DebugFuzzLine = DebugFuzzIdleLine;
         DebugFuzzFailed = false;
         DebugFuzzRan = false;
-        ReleaseTerrainOverlayInput(engine);
         _terrainOverlayAction = null;
         _session?.Units.Clear();
         _session?.Units.ReleaseSpawnInitializer();
@@ -806,18 +803,21 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
             (double)(_tickWatch.ElapsedTicks - t0) / System.Diagnostics.Stopwatch.Frequency * 1000.0);
         _stallLogged = false;
         _pathReplyPending = false;
-        if (_hashCount == _hashDigests.Length)
+        if (session.ComputeDigest)
         {
-            _hashDigests[_hashHead] = session.LastDigest;
-            _hashTicks[_hashHead] = session.TickCount;
-            _hashHead = (_hashHead + 1) % _hashDigests.Length;
-        }
-        else
-        {
-            int w = (_hashHead + _hashCount) % _hashDigests.Length;
-            _hashDigests[w] = session.LastDigest;
-            _hashTicks[w] = session.TickCount;
-            _hashCount++;
+            if (_hashCount == _hashDigests.Length)
+            {
+                _hashDigests[_hashHead] = session.LastDigest;
+                _hashTicks[_hashHead] = session.TickCount;
+                _hashHead = (_hashHead + 1) % _hashDigests.Length;
+            }
+            else
+            {
+                int w = (_hashHead + _hashCount) % _hashDigests.Length;
+                _hashDigests[w] = session.LastDigest;
+                _hashTicks[w] = session.TickCount;
+                _hashCount++;
+            }
         }
         if (!_autoReplayDone && _autoReplayAtTick >= 0 && session.TickCount >= _autoReplayAtTick)
         {
@@ -843,6 +843,15 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
     {
         var session = _session;
         if (session == null) return;
+        if (!session.ComputeDigest)
+        {
+            throw new InvalidOperationException("CrowdSimulation 会话未启用校验摘要计算(ComputeDigest=false)，无法执行回放对拍。");
+        }
+        if (session.TickCount <= 0)
+        {
+            throw new InvalidOperationException("CrowdSimulation 会话尚未推进任何 tick，无法执行回放对拍。");
+        }
+        ValidateContinuousDigestRing(session.TickCount);
         // Flush 只在执行时写日志。尚未到点的脚本行还在队列里，回放输入是日志再接上这段队列。
         var log = session.Commands.Log;
         int pending = session.Commands.PendingCount;
@@ -945,12 +954,20 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
         var mask = CrowdSimDiagnosticSection.None;
         bool missing = false;
         int n = _hashDigests.Length;
-        for (int i = 0; i < _hashCount; i++)
+        int expectedRecorded = Math.Min(replayDigests.Count, n);
+        int firstExpectedTick = replayDigests.Count - expectedRecorded + 1;
+        if (replayDigests.Count == 0 || _hashCount != expectedRecorded)
+        {
+            missing = true;
+        }
+        for (int i = 0; !missing && i < _hashCount; i++)
         {
             int w = (_hashHead + i) % n;
             int tick = _hashTicks[w];
             int index = tick - 1;
-            if ((uint)index >= (uint)replayDigests.Count || replayDigests[index].Tick != tick)
+            if (tick != firstExpectedTick + i ||
+                (uint)index >= (uint)replayDigests.Count ||
+                replayDigests[index].Tick != tick)
             {
                 missing = true;
                 break;
@@ -996,6 +1013,29 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
         ReplayStatus = chained || missing ? 2 : 1;
     }
 
+    private void ValidateContinuousDigestRing(int totalTicks)
+    {
+        int n = _hashDigests.Length;
+        int expectedRecorded = Math.Min(totalTicks, n);
+        if (_hashCount != expectedRecorded)
+        {
+            throw new InvalidOperationException(
+                $"CrowdSimulation 校验摘要环记录数不匹配(ticks={totalTicks}, recorded={_hashCount}, expected={expectedRecorded})，无法执行回放对拍。");
+        }
+
+        int firstExpectedTick = totalTicks - _hashCount + 1;
+        for (int i = 0; i < _hashCount; i++)
+        {
+            int w = (_hashHead + i) % n;
+            int recordedTick = _hashTicks[w];
+            if (recordedTick != firstExpectedTick + i)
+            {
+                throw new InvalidOperationException(
+                    $"CrowdSimulation 校验摘要环存在断档(slot={i}, recordedTick={recordedTick}, expectedTick={firstExpectedTick + i})，无法执行回放对拍。");
+            }
+        }
+    }
+
     public bool TryLocalSeatPlayerId(out int playerId)
     {
         playerId = 0;
@@ -1036,10 +1076,10 @@ public sealed partial class CrowdSimulationRuntime : IPresentationAlphaHold
     }
 
     /// <summary>VFS 跨 mod 解析(与 GameEngine.TryResolveSingleExistingUri 同一约定:多 mod 命中即冲突)。</summary>
-    internal static Stream OpenAsset(GameEngine engine, string relPath)
+    public static Stream OpenAsset(GameEngine engine, string relPath)
         => OpenAsset(engine.VFS, engine.ModLoader.LoadedModIds, relPath);
 
-    internal static Stream OpenAsset(IVirtualFileSystem vfs, IReadOnlyList<string> loadedModIds, string relPath)
+    public static Stream OpenAsset(IVirtualFileSystem vfs, IReadOnlyList<string> loadedModIds, string relPath)
     {
         string rel = relPath.Replace('\\', '/');
         string? found = null;
