@@ -185,6 +185,71 @@ namespace Ludots.Tests.ThreeC
             Assert.That(world.Get<CullState>(entity).IsVisible, Is.True);
         }
 
+        [Test]
+        public void FullCoverageBypass_DeactivateAndReactivateInPlace_BecomesVisibleAgain()
+        {
+            using World world = World.Create();
+            var worldSize = new WorldSizeSpec(new WorldAabbCm(0, 0, 10000, 10000), gridCellSizeCm: 1000);
+            var partition = new ChunkedGridSpatialPartitionWorld(chunkSizeCells: 64);
+            var spatial = new SpatialQueryService(new ChunkedGridSpatialPartitionBackend(partition, worldSize));
+            var camera = CreateCamera(targetX: 5000f, targetY: 5000f, distanceCm: 25000f);
+
+            const int entityCount = 70;
+            var entities = new Entity[entityCount];
+            for (int i = 0; i < entityCount; i++)
+            {
+                int xCm = 4500 + (i % 10) * 100;
+                int yCm = 4500 + (i / 10) * 100;
+                int cellX = xCm / worldSize.GridCellSizeCm;
+                int cellY = yCm / worldSize.GridCellSizeCm;
+                Entity entity = world.Create(
+                    WorldPositionCm.FromCm(xCm, yCm),
+                    new CullState(),
+                    new VisualTransform
+                    {
+                        Position = new Vector3(xCm * 0.01f, 0f, yCm * 0.01f),
+                        Rotation = Quaternion.Identity,
+                        Scale = Vector3.One,
+                    },
+                    new SpatialCellRef
+                    {
+                        CellX = cellX,
+                        CellY = cellY,
+                        State = SpatialMembershipState.Active,
+                    });
+                partition.Add(entity, cellX, cellY);
+                entities[i] = entity;
+            }
+
+            using var system = new CameraCullingSystem(world, camera, spatial, new StubViewController(), cullingConfig: CreateConfig());
+            for (int frame = 0; frame < WarmupFrames; frame++)
+            {
+                system.Update(0.016f);
+            }
+
+            // Frame 5 enters the hysteresis window (CadenceIntervalFrames = 4, last refresh was frame 4).
+            system.Update(0.016f);
+            Entity target = entities[0];
+            Assert.That(world.Get<CullState>(target).IsVisible, Is.True);
+            Assert.That(world.Get<CullState>(target).HysteresisOwnerToken, Is.Not.EqualTo(0));
+
+            // Frame 6 (still inside hysteresis window): deactivate spatial membership in place.
+            SpatialCellRef cellRef = world.Get<SpatialCellRef>(target);
+            cellRef.State = SpatialMembershipState.Deactivated;
+            world.Set(target, cellRef);
+            system.Update(0.016f);
+            Assert.That(world.Get<CullState>(target).IsVisible, Is.False);
+            Assert.That(world.Get<CullState>(target).HysteresisOwnerToken, Is.EqualTo(0));
+
+            // Frame 7 (still inside the exact same hysteresis window before frame 8 refresh): reactivate in place.
+            cellRef.State = SpatialMembershipState.Active;
+            world.Set(target, cellRef);
+            system.Update(0.016f);
+            Assert.That(world.Get<CullState>(target).IsVisible, Is.True,
+                "Reactivating spatial membership in place must not stay hidden behind a stale hysteresis anchor.");
+            Assert.That(world.Get<CullState>(target).HysteresisOwnerToken, Is.Not.EqualTo(0));
+        }
+
         private const int CadenceIntervalFrames = 4;
 
         private static CameraManager CreateCamera(float targetX, float targetY, float distanceCm)

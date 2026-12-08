@@ -12,6 +12,11 @@ namespace Ludots.Core.Spatial
     {
         void Add(Entity entity, int cellX, int cellY);
         void Remove(Entity entity, int cellX, int cellY);
+        void Move(Entity entity, int oldCellX, int oldCellY, int newCellX, int newCellY)
+        {
+            Remove(entity, oldCellX, oldCellY);
+            Add(entity, newCellX, newCellY);
+        }
         int Query(in IntRect cellRect, Span<Entity> buffer, out int dropped);
         void Clear();
     }

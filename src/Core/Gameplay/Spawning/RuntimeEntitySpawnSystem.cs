@@ -52,7 +52,8 @@ namespace Ludots.Core.Gameplay.Spawning
         private readonly Entity[] _presenterBatchCreated = new Entity[BatchEntityScratchCapacity];
         private readonly VisualTransform[] _presenterBatchOwnerTransforms = new VisualTransform[BatchEntityScratchCapacity];
         private readonly CullState[] _presenterBatchOwnerCulls = new CullState[BatchEntityScratchCapacity];
-        private readonly TemplateEntityBatchSpawner _templateBatchSpawner;
+        private TemplateEntityBatchSpawner _templateBatchSpawner;
+        private readonly List<(string ComponentName, Action<TemplateEntityBatchSpawner> RegisterAction)> _registeredBatchComponents = new();
         private readonly int[] _batchInitializerIndices = new int[BatchEntityScratchCapacity];
         private IRuntimeSpawnInstanceInitializer[] _instanceInitializers = new IRuntimeSpawnInstanceInitializer[4];
         private int _instanceInitializerCount;
@@ -60,8 +61,8 @@ namespace Ludots.Core.Gameplay.Spawning
         private readonly PresenterDefinitionRegistry? _presenterDefinitions;
         private readonly CompiledPresenterBootstrapRegistry? _presenterBootstrap;
         private readonly PresentationEventStream? _presentationEvents;
-        private readonly ISpatialPartitionWorld? _spatialPartition;
-        private readonly WorldSizeSpec _worldSizeSpec;
+        private ISpatialPartitionWorld? _spatialPartition;
+        private WorldSizeSpec _worldSizeSpec;
         private readonly PresentationTimingDiagnostics? _timingDiagnostics;
         private readonly ComponentAuthoringContext _authoringContext;
         private readonly OwnershipResolver? _ownership;
@@ -155,11 +156,50 @@ namespace Ludots.Core.Gameplay.Spawning
         public void RegisterBatchComponent<T>(string componentName) where T : unmanaged
         {
             _templateBatchSpawner.RegisterBatchComponent<T>(componentName);
+            Action<TemplateEntityBatchSpawner> action = spawner => spawner.RegisterBatchComponent<T>(componentName);
+            for (int i = 0; i < _registeredBatchComponents.Count; i++)
+            {
+                if (string.Equals(_registeredBatchComponents[i].ComponentName, componentName, StringComparison.Ordinal))
+                {
+                    _registeredBatchComponents[i] = (componentName, action);
+                    return;
+                }
+            }
+
+            _registeredBatchComponents.Add((componentName, action));
         }
 
         public bool UnregisterBatchComponent(string componentName)
         {
+            for (int i = 0; i < _registeredBatchComponents.Count; i++)
+            {
+                if (string.Equals(_registeredBatchComponents[i].ComponentName, componentName, StringComparison.Ordinal))
+                {
+                    _registeredBatchComponents.RemoveAt(i);
+                    break;
+                }
+            }
+
             return _templateBatchSpawner.UnregisterBatchComponent(componentName);
+        }
+
+        internal void SetSpatialPartition(ISpatialPartitionWorld? spatialPartition, WorldSizeSpec worldSizeSpec)
+        {
+            _spatialPartition = spatialPartition;
+            _worldSizeSpec = worldSizeSpec;
+            var updatedSpawner = new TemplateEntityBatchSpawner(
+                World,
+                _templateKeys,
+                _stableIds,
+                spatialPartition,
+                worldSizeSpec,
+                BatchEntityScratchCapacity);
+            for (int i = 0; i < _registeredBatchComponents.Count; i++)
+            {
+                _registeredBatchComponents[i].RegisterAction(updatedSpawner);
+            }
+
+            _templateBatchSpawner = updatedSpawner;
         }
 
         /// <summary>返回 1 基 kind。初始化器挂在这个系统实例上，不进进程静态，避免回放和活会话串世界。</summary>
@@ -973,6 +1013,9 @@ namespace Ludots.Core.Gameplay.Spawning
         {
             long prepareStart = Stopwatch.GetTimestamp();
             bool allHaveMapEntity = true;
+            bool canPreseedSpatialCellRef = CanPreseedSpatialCellRef(template);
+            WorldCmInt2 defaultWorldCm = default;
+            bool resolvedDefaultWorldCm = false;
             ushort initializerKind = _batchRequests[0].InstanceInitializerKind;
             IRuntimeSpawnInstanceInitializer? instanceInitializer = initializerKind == 0
                 ? null
@@ -982,6 +1025,23 @@ namespace Ludots.Core.Gameplay.Spawning
                 ref readonly var request = ref _batchRequests[i];
                 MapEntity? mapEntity = TryResolveMapEntity(in request);
                 allHaveMapEntity &= mapEntity.HasValue;
+                if (canPreseedSpatialCellRef && instanceInitializer == null)
+                {
+                    if (request.HasWorldPosition != 0)
+                    {
+                        canPreseedSpatialCellRef = _worldSizeSpec.Contains(request.WorldPositionCm.ToWorldCmInt2());
+                    }
+                    else
+                    {
+                        if (!resolvedDefaultWorldCm)
+                        {
+                            resolvedDefaultWorldCm = true;
+                            defaultWorldCm = ResolveTemplateDefaultWorldCm(template);
+                        }
+
+                        canPreseedSpatialCellRef = _worldSizeSpec.Contains(defaultWorldCm);
+                    }
+                }
                 _batchInitializerIndices[i] = request.InstanceInitializerIndex;
                 _templateBatchRequests[i] = new TemplateEntityBatchSpawner.TemplateBatchSpawnRequest(
                     request.WorldPositionCm,
@@ -1021,6 +1081,11 @@ namespace Ludots.Core.Gameplay.Spawning
             if (allHaveMapEntity)
             {
                 features |= TemplateBatchSpawnFeatures.MapEntity;
+            }
+
+            if (canPreseedSpatialCellRef)
+            {
+                features |= TemplateBatchSpawnFeatures.SpatialCellRef;
             }
 
             if (TemplateBatchOwnerPayloadPreseedPolicy.CanPreseedOwnerPayloadMarker(_presenterBootstrap, template, templateKeyId))
@@ -2308,6 +2373,37 @@ namespace Ludots.Core.Gameplay.Spawning
         private static double ElapsedMs(long startTimestamp)
         {
             return (Stopwatch.GetTimestamp() - startTimestamp) * 1000d / Stopwatch.Frequency;
+        }
+
+        private bool CanPreseedSpatialCellRef(EntityTemplate template)
+        {
+            if (_spatialPartition == null || _worldSizeSpec.GridCellSizeCm <= 0 || template?.Components == null)
+            {
+                return false;
+            }
+
+            return !template.Components.ContainsKey("SpatialPartitionExcluded") &&
+                   !template.Components.ContainsKey("PresentationDestroyPending") &&
+                   !template.Components.ContainsKey("SuspendedTag") &&
+                   !template.Components.ContainsKey("PresentationStaticTransform");
+        }
+
+        private static WorldCmInt2 ResolveTemplateDefaultWorldCm(EntityTemplate template)
+        {
+            if (template?.Components == null ||
+                !template.Components.TryGetValue("WorldPositionCm", out JsonNode? worldPosNode) ||
+                worldPosNode is not JsonObject worldPosObj ||
+                !worldPosObj.TryGetPropertyValue("Value", out JsonNode? valueNode) ||
+                valueNode is not JsonObject valueObj ||
+                !valueObj.TryGetPropertyValue("X", out JsonNode? xNode) ||
+                !valueObj.TryGetPropertyValue("Y", out JsonNode? yNode) ||
+                xNode == null ||
+                yNode == null)
+            {
+                return default;
+            }
+
+            return new WorldCmInt2(xNode.GetValue<int>(), yNode.GetValue<int>());
         }
 
         private int ResolveTemplateKeyId(string templateId, Entity owner)
