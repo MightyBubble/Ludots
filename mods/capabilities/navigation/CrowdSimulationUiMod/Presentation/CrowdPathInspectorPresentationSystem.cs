@@ -1,3 +1,4 @@
+using Ludots.Core.CrowdSimulation;
 using System;
 using System.Numerics;
 using Arch.System;
@@ -5,13 +6,15 @@ using Ludots.Core.CrowdSimulation.Nav;
 using Ludots.Core.CrowdSimulation.Nav.Pathing;
 using Ludots.Platform.Abstractions;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
-/// S3 两点路径世界层:起点/终点/悬停标记、折线、NavMesh 线框。文字面板由界面 mod 经 <see cref="CrowdHudFeed"/> 读取。
-/// 键鼠由 <see cref="S3PathInputSystem"/> 写入运行时队列,这里只读状态。
+/// 两点路径检验世界层:起点/终点/悬停标记、折线、NavMesh 线框。文字面板由界面 mod 经 <see cref="CrowdHudFeed"/> 读取。
+/// 键鼠由 <see cref="CrowdPathInspectorInputSystem"/> 写入运行时队列,这里只读状态。
 /// </summary>
-public sealed class S3PathDemoPresentationSystem : ISystem<float>
+public sealed class CrowdPathInspectorPresentationSystem : ISystem<float>
 {
     private static readonly Vector4 Magenta = new(1f, 0.25f, 0.78f, 1f);
     private static readonly Vector4 StartGreen = new(0.3f, 0.85f, 0.4f, 1f);
@@ -23,7 +26,7 @@ public sealed class S3PathDemoPresentationSystem : ISystem<float>
     private static readonly RouteVisualId RouteGoal = new(3);
     private static readonly RouteVisualId RouteHover = new(4);
 
-    private readonly S3PathDemoRuntime _runtime;
+    private readonly CrowdPathInspectorRuntime _runtime;
     private readonly RouteVisualBuffer _routeVisuals;
 
     private int _wireNavId = -1;
@@ -32,8 +35,8 @@ public sealed class S3PathDemoPresentationSystem : ISystem<float>
     private PathResult? _routeCacheSource;
     private Vector2[] _routePoints = Array.Empty<Vector2>();
 
-    internal S3PathDemoPresentationSystem(
-        S3PathDemoRuntime runtime,
+    internal CrowdPathInspectorPresentationSystem(
+        CrowdPathInspectorRuntime runtime,
         RouteVisualBuffer routeVisuals)
     {
         _runtime = runtime;

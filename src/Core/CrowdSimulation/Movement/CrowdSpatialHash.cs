@@ -1,5 +1,8 @@
 using System;
+using System.Runtime.CompilerServices;
+using Arch.Core;
 using Ludots.Core.Mathematics.FixedPoint;
+using Schedulers;
 
 namespace Ludots.Core.CrowdSimulation.Movement;
 
@@ -56,6 +59,7 @@ public sealed class CrowdSpatialHash
         _cellSizeInt = cellRaw > 0 && (cellRaw & ((1L << Fix64.FractionalBits) - 1)) == 0
             ? (int)(cellRaw >> Fix64.FractionalBits)
             : 0;
+        _cellSizePositiveRaw = cellRaw > 0 ? cellRaw : 0L;
         _rings = rings;
         _reachCm = reachCm;
         _dim = (int)Fix64.Ceiling(Fix64.FromInt(worldSizeCm) / hashCellSizeCm).ToLong();
@@ -104,16 +108,26 @@ public sealed class CrowdSpatialHash
     internal void PrimeStampGeneration(uint generation) => _generation = generation;
 
     private readonly int _cellSizeInt;
+    private readonly long _cellSizePositiveRaw;
+    private NeighborTableJob[] _neighborJobs = Array.Empty<NeighborTableJob>();
+    private JobHandle[] _neighborHandles = Array.Empty<JobHandle>();
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int CellAtCm(Fix64 vCm)
     {
-        // 格长是正整数时走 raw 整数除（向零）。否则走定点除法。负坐标的商再钳到 0，所以负格号仍是 0。
-        int c = _cellSizeInt != 0
-            ? (int)Fix64.DivPositiveInt(vCm, _cellSizeInt).ToLong()
+        long raw = vCm.RawValue;
+        if (raw <= 0L)
+        {
+            return 0;
+        }
+
+        int c = _cellSizePositiveRaw != 0L
+            ? (int)(raw / _cellSizePositiveRaw)
             : (int)(vCm / CellSizeCm).ToLong();
         return c < 0 ? 0 : c >= _dim ? _dim - 1 : c;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int RingOf(Fix64 radiusCm)
     {
         int ring = (int)Fix64.Ceiling((radiusCm + _reachCm) / CellSizeCm).ToLong();
@@ -121,16 +135,24 @@ public sealed class CrowdSpatialHash
     }
 
     /// <summary>重建(每子步一次;x/y/radius 按单位稠密序)。</summary>
-    public void Build(Fix64Vec2[] positions, Fix64[] radiiCm, int n)
+    public void Build(Fix64Vec2[] positions, Fix64[] radiiCm, int n, int parallelWorkerCount = 0)
     {
         if (n > Items.Length) throw new InvalidOperationException("CrowdSpatialHash capacity exceeded");
+        long cachedRadiusRaw = long.MinValue;
+        int cachedRing = 1;
         if (n == _lastN && _generation != 0)
         {
             int i = 0;
             for (; i < n; i++)
             {
                 if (CellOf[i] != CellAtCm(positions[i].Y) * _dim + CellAtCm(positions[i].X)) break;
-                if (UnitRing[i] != RingOf(radiiCm[i])) break;
+                long rRaw = radiiCm[i].RawValue;
+                if (rRaw != cachedRadiusRaw)
+                {
+                    cachedRadiusRaw = rRaw;
+                    cachedRing = RingOf(radiiCm[i]);
+                }
+                if (UnitRing[i] != cachedRing) break;
             }
 
             if (i == n) { Reused++; return; }
@@ -150,7 +172,13 @@ public sealed class CrowdSpatialHash
         for (int i = 0; i < n; i++)
         {
             int c = CellAtCm(positions[i].Y) * _dim + CellAtCm(positions[i].X);
-            int ring = RingOf(radiiCm[i]);
+            long rRaw = radiiCm[i].RawValue;
+            if (rRaw != cachedRadiusRaw)
+            {
+                cachedRadiusRaw = rRaw;
+                cachedRing = RingOf(radiiCm[i]);
+            }
+            int ring = cachedRing;
             UnitRing[i] = (byte)ring;
             CellOf[i] = c;
             if (_stamp[c] != generation)
@@ -175,17 +203,74 @@ public sealed class CrowdSpatialHash
             offset += _count[c];
         }
 
-        for (int k = 0; k < activeCount; k++)
+        int effectiveWorkers = parallelWorkerCount > 0
+            ? Math.Min(parallelWorkerCount, Math.Max(1, Environment.ProcessorCount))
+            : Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
+        if (effectiveWorkers > 1 && activeCount >= 512 && Arch.Core.World.SharedJobScheduler is { IsMainThread: true } scheduler)
         {
-            int c = Active[k], cy = c / _dim, cx = c - cy * _dim, baseIdx = k * Width, need = _cellRing[c];
+            BuildNeighborTablesParallel(scheduler, activeCount, generation, rr, effectiveWorkers);
+        }
+        else
+        {
+            BuildNeighborTablesRange(0, activeCount, generation, rr);
+        }
+
+        ActiveCount = activeCount;
+        // 按单位下标插入:格内邻序与稠密序一致(回放可复现)。
+        for (int i = 0; i < n; i++)
+        {
+            int p = _cursor[CellOf[i]]++;
+            Items[p] = i;
+            ItemRing[p] = UnitRing[i];
+        }
+    }
+
+    private void BuildNeighborTablesParallel(JobScheduler scheduler, int activeCount, uint generation, int rr, int workers)
+    {
+        if (_neighborJobs.Length < workers)
+        {
+            var jobs = new NeighborTableJob[workers];
+            for (int i = 0; i < _neighborJobs.Length; i++) jobs[i] = _neighborJobs[i];
+            for (int i = _neighborJobs.Length; i < workers; i++) jobs[i] = new NeighborTableJob();
+            _neighborJobs = jobs;
+            _neighborHandles = new JobHandle[workers];
+        }
+
+        int baseLen = activeCount / workers;
+        int rem = activeCount % workers;
+        int start = 0;
+        for (int w = 0; w < workers; w++)
+        {
+            int len = baseLen + (w < rem ? 1 : 0);
+            var job = _neighborJobs[w];
+            job.Hash = this;
+            job.Start = start;
+            job.End = start + len;
+            job.Generation = generation;
+            job.Rr = rr;
+            _neighborHandles[w] = scheduler.Schedule(job);
+            start += len;
+        }
+
+        scheduler.Flush();
+        for (int w = 0; w < workers; w++) _neighborHandles[w].Complete();
+    }
+
+    private void BuildNeighborTablesRange(int start, int end, uint generation, int rr)
+    {
+        int dim = _dim;
+        int width = Width;
+        for (int k = start; k < end; k++)
+        {
+            int c = Active[k], cy = c / dim, cx = c - cy * dim, baseIdx = k * width, need = _cellRing[c];
             int found = 0, o = 0;
             for (int r = 0; r <= need; r++)
             {
                 for (int e = RingEnd[r]; o < e; o++)
                 {
                     int nx = cx + Ox[o], ny = cy + Oy[o];
-                    if (nx < 0 || ny < 0 || nx >= _dim || ny >= _dim) continue;
-                    int cellIndex = ny * _dim + nx;
+                    if (nx < 0 || ny < 0 || nx >= dim || ny >= dim) continue;
+                    int cellIndex = ny * dim + nx;
                     if (_stamp[cellIndex] == generation)
                     {
                         int pos = baseIdx + found++;
@@ -198,15 +283,16 @@ public sealed class CrowdSpatialHash
                 RingCount[k * rr + r] = (byte)found;
             }
         }
+    }
 
-        ActiveCount = activeCount;
-        // 按单位下标插入:格内邻序与稠密序一致(回放可复现)。
-        for (int i = 0; i < n; i++)
-        {
-            int p = _cursor[CellOf[i]]++;
-            Items[p] = i;
-            ItemRing[p] = UnitRing[i];
-        }
+    private sealed class NeighborTableJob : IJob
+    {
+        public CrowdSpatialHash Hash = null!;
+        public int Start;
+        public int End;
+        public uint Generation;
+        public int Rr;
+        public void Execute() => Hash.BuildNeighborTablesRange(Start, End, Generation, Rr);
     }
 
     public void CellRect(Fix64 minX, Fix64 minY, Fix64 maxX, Fix64 maxY, out int x0, out int y0, out int x1, out int y1)

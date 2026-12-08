@@ -5,7 +5,7 @@ using Ludots.Core.Config;
 namespace Ludots.Core.CrowdSimulation.Presentation;
 
 /// <summary>玩家视角与调试视图共用的基础色（plan、ink、paper 等）。</summary>
-internal static class CrowdPresentationPalette
+public static class CrowdPresentationPalette
 {
     public const string RelativePath = "CrowdSimulationPresentationPalette.json";
 

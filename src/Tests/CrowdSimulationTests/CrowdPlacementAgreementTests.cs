@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using Ludots.Core.CrowdSimulation.Presentation;
 using Ludots.Core.CrowdSimulation.Structures;
 using Ludots.Core.CrowdSimulation.Units;
@@ -49,11 +50,11 @@ public sealed class CrowdPlacementAgreementTests
         var free = FindCell(store, land, -1);
         int hoverX = free.X * cell + cell / 2;
         int hoverY = free.Y * cell + cell / 2;
-        var demo = new S4DeployDemoRuntime(null);
+        var demo = new CrowdSandboxRuntime(null);
         demo.UseViewLabels(CrowdViewCatalog.Named(("route", "路线")));
         demo.UsePalette(new[]
         {
-            new S4DeployDemoRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, cell, 0, 0, "CrowdSimulation.S4.Template1"),
+            new CrowdSandboxRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, cell, 0, 0, "CrowdSimulation.S4.Template1"),
         });
         demo.EnqueueTool(CrowdClickTool.Structure);
         demo.Tick();
@@ -62,7 +63,7 @@ public sealed class CrowdPlacementAgreementTests
         var overlay = new ScreenOverlayBuffer();
         var presentation = Presentation();
         var feed = new CrowdHudFeed(demo, presentation, () => session, () => null, null);
-        var system = new S4DeployDemoPresentationSystem(demo, routes, overlay, () => session, presentation, feed);
+        var system = new CrowdSandboxPresentationSystem(demo, routes, overlay, () => session, presentation, feed);
         system.Update(0f);
 
         var template = session.Config.Structures.Templates[store.TemplateIndexOf("building")];

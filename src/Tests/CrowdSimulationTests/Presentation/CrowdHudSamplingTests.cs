@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Text.Json.Nodes;
 using Ludots.Core.CrowdSimulation.Presentation;
 using Ludots.Core.CrowdSimulation.Units;
@@ -15,7 +16,7 @@ public sealed class CrowdHudSamplingTests
     public void ClosedPanels_NeverRead_AndStayHidden()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         var debug = ShippedDebugView();
         Assert.That(debug.NavPanel, Is.False, "出厂配置导航页关着");
         Assert.That(debug.TelemetryPanel, Is.True, "出厂配置照原型常开遥测");
@@ -42,7 +43,7 @@ public sealed class CrowdHudSamplingTests
     public void NavPanelKey_OpensCacheTab_SamplesAtItsOwnRate_AndStopsWhenClosed()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         var debug = ShippedDebugView();
         debug.TelemetryPanel = false;
         feed.UseDebugView(debug);
@@ -77,7 +78,7 @@ public sealed class CrowdHudSamplingTests
     public void InspectTab_ClickedOpen_SamplesOnlyWhileShown()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         var debug = ShippedDebugView();
         debug.TelemetryPanel = false;
         feed.UseDebugView(debug);
@@ -103,7 +104,7 @@ public sealed class CrowdHudSamplingTests
     public void TelemetryPanel_SamplesOnOpenThenAtItsOwnRate_AndStopsWhenClosed()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         var debug = ShippedDebugView();
         debug.TelemetryPanel = false;
         feed.UseDebugView(debug);
@@ -140,7 +141,7 @@ public sealed class CrowdHudSamplingTests
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s1337");
         Assert.That(CrowdDeployment.SpawnAt(session, Fix64.FromInt(480000), Fix64.FromInt(560000), 4, 1, 0, 0), Is.EqualTo(4));
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         var player = ShippedPlayerView(session);
         feed.UsePlayerView(player);
         using var ui = new CrowdHudTestHost();
@@ -167,7 +168,7 @@ public sealed class CrowdHudSamplingTests
     public void StatusPanel_DoesNotReadInsideItsPeriod()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         using var ui = new CrowdHudTestHost();
         ui.Frame(feed);
         int period = ui.Settings.SampleMs.Status;
@@ -183,7 +184,7 @@ public sealed class CrowdHudSamplingTests
     public void NoFeed_UnmountsAndReadsNothing()
     {
         var (_, session) = Parity.S4DeployTruthTests.BuildSession("s7");
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         using var ui = new CrowdHudTestHost();
         ui.Frame(feed);
         Assert.That(ui.Controller.Mounted, Is.True);

@@ -19,7 +19,10 @@ using Ludots.Core.Presentation.Utils;
 using Ludots.Core.Scripting;
 using Ludots.Platform.Abstractions;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 调试视图只读绘制。热力走可走区域通道的直接 RGBA：渲染端不接收 Heat 种类。
@@ -706,7 +709,7 @@ internal sealed class CrowdDebugViewFrame
         if (palette == null)
             throw new InvalidOperationException("调试视图按队伍着色需要玩家调色板。");
 
-        int[] ids = session.Config.PairRules.PlayerIds;
+        ReadOnlySpan<int> ids = session.Config.PairRules.GetPlayerIds();
         if ((uint)playerIndex >= (uint)ids.Length)
             throw new InvalidOperationException($"调试视图按队伍着色：玩家表序 {playerIndex} 越界。");
         int playerId = ids[playerIndex];
@@ -1089,13 +1092,13 @@ internal sealed class CrowdDebugViewFrame
     }
 }
 
-internal sealed class S4DeployFrameProjector : IGlobalFieldVisualProjector
+internal sealed class CrowdSandboxFrameProjector : IGlobalFieldVisualProjector
 {
-    private readonly S4DeployDemoViewProjector _demo;
+    private readonly CrowdSandboxViewProjector _demo;
     private readonly CrowdDebugViewFrame _frame;
     private readonly Func<CrowdSimSession?> _session;
 
-    public S4DeployFrameProjector(S4DeployDemoViewProjector demo, CrowdDebugViewFrame frame, Func<CrowdSimSession?> session)
+    public CrowdSandboxFrameProjector(CrowdSandboxViewProjector demo, CrowdDebugViewFrame frame, Func<CrowdSimSession?> session)
     {
         _demo = demo;
         _frame = frame;

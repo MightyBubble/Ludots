@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Diagnostics;
 using System.Globalization;
 using CrowdSimulationTests.Parity;
@@ -50,7 +51,7 @@ public sealed class CrowdHud50KUiPathTests
         CrowdKernel50KBenchmarkTests.Advance(session, reference, watch, scenario.WarmupTicks, null, null, null);
         Assert.That(session.Units.Count, Is.EqualTo(scenario.Units));
 
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         var debug = CrowdHudSamplingTests.ShippedDebugView();
         debug.NavPanel = debugTab == "cache";
         debug.TelemetryPanel = true;

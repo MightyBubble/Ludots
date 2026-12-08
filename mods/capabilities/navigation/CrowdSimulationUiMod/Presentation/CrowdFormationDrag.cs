@@ -1,6 +1,8 @@
 using System;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 右键拖线：中点是目标，长度是队宽，朝向是拖动方向旋转 −90°。

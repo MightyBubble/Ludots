@@ -21,6 +21,7 @@
       "Name": {
         "Value": "CrowdSimulation.Blocker.140m"
       },
+      "PresentationStaticTransform": {},
       "WorldPositionCm": {
         "Value": {
           "X": 0,
@@ -48,6 +49,7 @@
       "Name": {
         "Value": "CrowdSimulation.Blocker.50m"
       },
+      "PresentationStaticTransform": {},
       "WorldPositionCm": {
         "Value": {
           "X": 0,
@@ -75,6 +77,7 @@
       "Name": {
         "Value": "CrowdSimulation.Blocker.35m"
       },
+      "PresentationStaticTransform": {},
       "WorldPositionCm": {
         "Value": {
           "X": 0,
@@ -102,6 +105,7 @@
       "Name": {
         "Value": "CrowdSimulation.Bridge"
       },
+      "PresentationStaticTransform": {},
       "WorldPositionCm": {
         "Value": {
           "X": 0,

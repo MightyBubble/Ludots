@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 
 namespace Ludots.Core.CrowdSimulation.Presentation;
 
-internal sealed class CrowdViewCatalog
+public sealed class CrowdViewCatalog
 {
     public string[] Ids { get; }
     public string[] Labels { get; }
@@ -71,7 +71,7 @@ internal sealed class CrowdViewCatalog
     }
 }
 
-internal sealed class CrowdViewCatalogConverter : JsonConverter<CrowdViewCatalog>
+public sealed class CrowdViewCatalogConverter : JsonConverter<CrowdViewCatalog>
 {
     public override CrowdViewCatalog Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {

@@ -94,8 +94,8 @@ public sealed class CrowdLeader
         return new Fix64Vec2(XCm - Hy * lat - Hx * back, YCm + Hx * lat - Hy * back);
     }
 
-    internal int PathCount => _count;
-    internal Fix64Vec2 PathAt(int index) => _path[index];
+    public int PathCount => _count;
+    public Fix64Vec2 PathAt(int index) => _path[index];
     internal bool IsWall(int cell) => _wall.Contains(cell);
 
     /// <summary>

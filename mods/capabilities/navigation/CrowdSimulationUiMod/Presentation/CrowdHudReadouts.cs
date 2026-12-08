@@ -5,7 +5,9 @@ using Ludots.Core.CrowdSimulation.Runtime;
 using Ludots.Core.CrowdSimulation.Structures;
 using Ludots.Core.CrowdSimulation.Units;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 public enum CrowdHudKind : byte
 {
@@ -56,7 +58,7 @@ public sealed class CrowdHudText
     public string PendingNav { get; } = string.Empty;
 }
 
-/// <summary>S3 两点路径演示的一次读数。</summary>
+/// <summary>两点路径检验视图的一次读数。</summary>
 public record struct CrowdPathHud
 {
     public int RequestTick;
@@ -74,7 +76,7 @@ public record struct CrowdPathHud
     public string? Fault;
 }
 
-/// <summary>S4 部署演示的一次读数：会话计数、工具态、最近重烘、回放、校验与模糊结论。</summary>
+/// <summary>沙盒部署视图的一次读数：会话计数、工具态、最近重烘、回放、校验与模糊结论。</summary>
 public record struct CrowdDeployHud
 {
     public bool SessionActive;

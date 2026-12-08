@@ -1,4 +1,6 @@
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 public enum CrowdCommandCardState : byte
 {

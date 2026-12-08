@@ -10,7 +10,9 @@ using Ludots.Core.Mathematics.FixedPoint;
 using Ludots.Core.Presentation.ChunkDebug;
 using Ludots.Core.Scripting;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 public enum CrowdClickTool : byte
 {
@@ -22,12 +24,12 @@ public enum CrowdClickTool : byte
 }
 
 /// <summary>
-/// S4 部署演示交互运行时。视图、点击工具和播放态在仿真 tick 边界消费。
+/// 沙盒部署交互运行时。视图、点击工具和播放态在仿真 tick 边界消费。
     /// 爆炸、生成、放置、拆除、部署、散开、满容量、清缓存、避让频率和重烘切片数只提交群体指令。
 /// 暂停只挡住 tick 推进。倍速是 Simulation 域的时间缩放令牌。
 /// 首条现场指令进入会话后停用本次激活的自动回放。
 /// </summary>
-public sealed class S4DeployDemoRuntime
+public sealed class CrowdSandboxRuntime
 {
     /// <summary>面板上的一格：手势条目加选择键。fixedPath 的终点 = 起点 + ToOffset；其他手势的 ToOffset 为 0。</summary>
     public sealed record PaletteChoice(
@@ -161,7 +163,7 @@ public sealed class S4DeployDemoRuntime
         _speedToken = default;
     }
 
-    public S4DeployDemoRuntime(GameEngine? engine) => _engine = engine;
+    public CrowdSandboxRuntime(GameEngine? engine) => _engine = engine;
 
     /// <summary>遥测区块展开与区块调试面板同一可见开关;无引擎(无头)时保持折叠。</summary>
     public bool TelemetryExpanded =>
@@ -427,7 +429,7 @@ public sealed class S4DeployDemoRuntime
         lock (_inputGate) _inputQueue.Enqueue(action);
     }
 
-    /// <summary>固定步消费队列。S4DeployInputSystem 在 PostMovement、会话步进之前调用。</summary>
+    /// <summary>固定步消费队列。CrowdSandboxInputSystem 在 PostMovement、会话步进之前调用。</summary>
     public void Tick()
     {
         if (!Active) return;

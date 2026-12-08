@@ -11,7 +11,7 @@ namespace Ludots.Core.CrowdSimulation.Presentation;
 /// CrowdSimulationDebugView.json。叠加层默认开关、检视组合、箭头像素阈值和颜色都在这里。
 /// 缺字段、未知键、越界在装载时失败，不补值。
 /// </summary>
-internal sealed class CrowdSimulationDebugViewConfig
+public sealed class CrowdSimulationDebugViewConfig
 {
     public const int ColorOff = 0;
     public const int ColorTeam = 1;
@@ -100,13 +100,13 @@ internal sealed class CrowdSimulationDebugViewConfig
     }
 }
 
-internal sealed class CrowdDebugViewInspect
+public sealed class CrowdDebugViewInspect
 {
     [JsonRequired] public string AgentType { get; init; } = "";
     [JsonRequired] public string Profile { get; init; } = "";
 }
 
-internal sealed class CrowdDebugViewOverlays
+public sealed class CrowdDebugViewOverlays
 {
     [JsonRequired] public bool Funnel { get; init; }
     [JsonRequired] public bool Corridor { get; init; }
@@ -121,7 +121,7 @@ internal sealed class CrowdDebugViewOverlays
     [JsonRequired] public bool FormationSlots { get; init; }
 }
 
-internal sealed class CrowdDebugRgba
+public sealed class CrowdDebugRgba
 {
     [JsonRequired] public int Red { get; init; }
     [JsonRequired] public int Green { get; init; }
@@ -145,7 +145,7 @@ internal sealed class CrowdDebugRgba
     }
 }
 
-internal sealed class CrowdDebugViewColors
+public sealed class CrowdDebugViewColors
 {
     [JsonRequired] public CrowdDebugRgba Nav { get; init; } = null!;
     [JsonRequired] public CrowdDebugRgba Plan { get; init; } = null!;
@@ -204,7 +204,7 @@ internal sealed class CrowdDebugViewColors
     }
 }
 
-internal sealed class CrowdDebugViewLayers
+public sealed class CrowdDebugViewLayers
 {
     [JsonRequired] public int Paper { get; init; }
     [JsonRequired] public int Corridor { get; init; }
@@ -230,7 +230,7 @@ internal sealed class CrowdDebugViewLayers
     }
 }
 
-internal sealed class CrowdDebugViewActions
+public sealed class CrowdDebugViewActions
 {
     [JsonRequired] public string ToggleFunnel { get; init; } = "";
     [JsonRequired] public string ToggleCorridor { get; init; } = "";
@@ -281,7 +281,7 @@ internal sealed class CrowdDebugViewActions
 }
 
 /// <summary>F9/F10 面板的初始开关。面板布局与采样节奏属于界面 mod，不在这里。</summary>
-internal sealed class CrowdDebugViewPanels
+public sealed class CrowdDebugViewPanels
 {
     [JsonRequired] public bool Nav { get; init; }
     [JsonRequired] public bool Telemetry { get; init; }

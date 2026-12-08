@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Linq;
 using Ludots.Core.Client;
 using Ludots.Core.CrowdSimulation.Config;
@@ -463,14 +464,14 @@ public sealed class CrowdDeployToolTests
             engine.SetService(CoreServiceKeys.ClientLocalSeatRegistry, seats);
         }
 
-        var demo = new S4DeployDemoRuntime(engine);
+        var demo = new CrowdSandboxRuntime(engine);
         demo.UseViewLabels(CrowdViewCatalog.Named(("route", "路线")));
         demo.UsePalette(new[]
         {
-            new S4DeployDemoRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, 14000, 0, 0, "t1"),
-            new S4DeployDemoRuntime.PaletteChoice("flood", "flood", "泛洪", CrowdPlacementGesture.Point, 8000, 0, 0, "t2"),
-            new S4DeployDemoRuntime.PaletteChoice("roadFixed", "road", "道路", CrowdPlacementGesture.FixedPath, 3000, 25000, 0, "t3"),
-            new S4DeployDemoRuntime.PaletteChoice("roadTwoPoint", "road", "连线", CrowdPlacementGesture.TwoPoint, 3000, 0, 0, "t4"),
+            new CrowdSandboxRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, 14000, 0, 0, "t1"),
+            new CrowdSandboxRuntime.PaletteChoice("flood", "flood", "泛洪", CrowdPlacementGesture.Point, 8000, 0, 0, "t2"),
+            new CrowdSandboxRuntime.PaletteChoice("roadFixed", "road", "道路", CrowdPlacementGesture.FixedPath, 3000, 25000, 0, "t3"),
+            new CrowdSandboxRuntime.PaletteChoice("roadTwoPoint", "road", "连线", CrowdPlacementGesture.TwoPoint, 3000, 0, 0, "t4"),
         });
         demo.UseDebugTools(Tools(), Rates());
         demo.ArmSession(session);
@@ -479,7 +480,7 @@ public sealed class CrowdDeployToolTests
 
     private sealed class Host : IDisposable
     {
-        public Host(GameEngine engine, CrowdSimSession session, S4DeployDemoRuntime demo, PathQueryService? service, long simDt, int subSteps)
+        public Host(GameEngine engine, CrowdSimSession session, CrowdSandboxRuntime demo, PathQueryService? service, long simDt, int subSteps)
         {
             Engine = engine;
             Session = session;
@@ -491,7 +492,7 @@ public sealed class CrowdDeployToolTests
 
         public GameEngine Engine { get; }
         public CrowdSimSession Session { get; }
-        public S4DeployDemoRuntime Demo { get; }
+        public CrowdSandboxRuntime Demo { get; }
         public PathQueryService? Service { get; }
         public long SimDt { get; }
         public int SubSteps { get; }

@@ -78,6 +78,8 @@ public sealed class CrowdFog
     private readonly byte[] _opaque;
     private bool _opaqueDirty;
     public int Refreshes;           // 诊断:刷新次数
+    /// <summary>权威可见性变更版本号：任意刷新、显露、遮蔽、遗忘或视野合并都会递增。</summary>
+    public int VisibilityRevision { get; private set; }
 
     public CrowdFog(
         CrowdSimulationRuntimeConfig config,
@@ -412,6 +414,7 @@ public sealed class CrowdFog
         Reconcile(g);
         Version[g]++;
         Refreshes++;
+        VisibilityRevision++;
     }
 
     private struct OpenStamp : IVisionStampFilter
@@ -605,6 +608,7 @@ public sealed class CrowdFog
         }
 
         DropUnbelieved(forget);
+        VisibilityRevision++;
     }
 
     /// <summary>该区域的当前视野被遮到 until tick:visible 即刻清,重建被 obsN 门住;
@@ -624,6 +628,7 @@ public sealed class CrowdFog
 
             ObsN[o + c]++;
         }
+        VisibilityRevision++;
     }
 
     private void ExpireObscured(int tick)
@@ -710,6 +715,7 @@ public sealed class CrowdFog
         }
 
         DropUnbelieved(dropped);
+        VisibilityRevision++;
     }
 
     /// <summary>共享视野:组 b 并入 a(低组号存活,与构造的 root[max]=min 同款)。可见和已探索按格 OR，
@@ -785,6 +791,7 @@ public sealed class CrowdFog
                 $"视野组 {from} 的雾场 scope {fromField.ScopeKeyId} 不在存储里，无法退役。");
         }
 
+        VisibilityRevision++;
         return to;
     }
 

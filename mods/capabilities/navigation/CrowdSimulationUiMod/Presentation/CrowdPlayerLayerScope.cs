@@ -1,7 +1,9 @@
 using Arch.Core;
 using Ludots.Core.Gameplay.GAS.Components;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 模板层和半径窗只决定之后的框选、全选和空选择下令还看不看得见这些单位。

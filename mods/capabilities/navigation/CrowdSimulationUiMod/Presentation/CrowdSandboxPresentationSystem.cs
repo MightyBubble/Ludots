@@ -1,3 +1,4 @@
+using Ludots.Core.CrowdSimulation;
 using System;
 using System.Numerics;
 using Arch.System;
@@ -9,15 +10,16 @@ using Ludots.Core.CrowdSimulation.Units;
 using Ludots.Core.Mathematics.FixedPoint;
 using Ludots.Core.Presentation.Hud;
 using Ludots.Platform.Abstractions;
+using Ludots.Core.CrowdSimulation.Presentation;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
-/// S4 部署演示世界层:分层视图线框、建造足迹预览、重烘脏 tile 闪烁。
-/// 键鼠由 <see cref="S4DeployInputSystem"/> 写入演示态与群体指令队列,这里只读状态。
+/// 沙盒部署世界表现层:分层视图线框、建造足迹预览、重烘脏 tile 闪烁。
+/// 键鼠由 <see cref="CrowdSandboxInputSystem"/> 写入演示态与群体指令队列,这里只读状态。
 /// 文字面板由界面 mod 经 <see cref="CrowdHudFeed"/> 读取，这里只把本帧预览结论交给它。
 /// </summary>
-public sealed class S4DeployDemoPresentationSystem : ISystem<float>
+public sealed class CrowdSandboxPresentationSystem : ISystem<float>
 {
     private static readonly Vector4 GoalCyan = new(0.25f, 0.85f, 1f, 1f);
     private static readonly Vector4 HoverWhite = new(1f, 1f, 1f, 0.7f);
@@ -38,14 +40,14 @@ public sealed class S4DeployDemoPresentationSystem : ISystem<float>
 
     private const long FlashMs = 2500; // 脏 tile 闪烁时长(呈现口径,与仿真无关)
 
-    private readonly S4DeployDemoRuntime _demo;
+    private readonly CrowdSandboxRuntime _demo;
     private readonly RouteVisualBuffer _routeVisuals;
     private readonly ScreenOverlayBuffer _overlay;
     private readonly Func<CrowdSimSession?> _sessionSource;
     private readonly CrowdPresentationConfig _presentation;
     private readonly CrowdHudFeed _feed;
 
-    private readonly S4DeployNavWireframe _wire = new();
+    private readonly CrowdSandboxNavWireframe _wire = new();
     private CrowdDebugViewFrame? _debugView;
     private CrowdPlayerViewHost? _playerView;
     internal Func<bool>? SuppressDominantGoal;
@@ -64,8 +66,8 @@ public sealed class S4DeployDemoPresentationSystem : ISystem<float>
     private Vector4 _placePortal;
     private static readonly RouteVisualId PreviewCellBase = new(4096);
 
-    internal S4DeployDemoPresentationSystem(
-        S4DeployDemoRuntime demo,
+    internal CrowdSandboxPresentationSystem(
+        CrowdSandboxRuntime demo,
         RouteVisualBuffer routeVisuals,
         ScreenOverlayBuffer overlay,
         Func<CrowdSimSession?> sessionSource,
@@ -110,7 +112,7 @@ public sealed class S4DeployDemoPresentationSystem : ISystem<float>
 
         // 路线视图:主力组目标标记(流场贴花由视图投影器写场)
         bool suppressGoal = SuppressDominantGoal != null && SuppressDominantGoal();
-        if (_demo.ViewMode == 0 && !suppressGoal && S4DeployDemoViewProjector.DominantGroup(session) is { Goal: >= 0 } group)
+        if (_demo.ViewMode == 0 && !suppressGoal && CrowdSandboxViewProjector.DominantGroup(session) is { Goal: >= 0 } group)
         {
             int navCellsPerSide = session.Config.NavCellsPerSide;
             _routeVisuals.AddMarker(GoalMarker, new Vector2((group.Goal % navCellsPerSide + 0.5f) * navCellVisual, (group.Goal / navCellsPerSide + 0.5f) * navCellVisual), RouteVisualMarkerShape.Diamond, navCellVisual * 1.2f, 1.5f, GoalCyan);
@@ -176,11 +178,11 @@ public sealed class S4DeployDemoPresentationSystem : ISystem<float>
         _feed.NotePreview(pointer.HasValue, previewShown, previewValid, previewReason);
     }
 
-    /// <summary>预览足迹与 <see cref="S4DeployDemoRuntime"/> 提交的 placeStructure 同一形状。</summary>
+    /// <summary>预览足迹与 <see cref="CrowdSandboxRuntime"/> 提交的 placeStructure 同一形状。</summary>
     private CrowdPlacementReject JudgePreview(
         CrowdSimSession session,
         CrowdStructuresStore store,
-        S4DeployDemoRuntime.PaletteChoice choice,
+        CrowdSandboxRuntime.PaletteChoice choice,
         int xCm,
         int yCm,
         out int count)
@@ -329,7 +331,7 @@ public sealed class S4DeployDemoPresentationSystem : ISystem<float>
     internal static bool NavVariantPending(CrowdSimSession session, int viewMode)
     {
         if (viewMode != 1 && viewMode != 2) return false;
-        var group = S4DeployDemoViewProjector.DominantGroup(session);
+        var group = CrowdSandboxViewProjector.DominantGroup(session);
         if (group == null || group.NavId < CrowdBeliefNavs.BeliefStride) return false;
         return !session.TryGetMaterializedNav(group.NavId, out _);
     }

@@ -32,6 +32,46 @@ public sealed class CrowdReplayRingTests
         Assert.That(host.ReplayDivergenceTick, Is.EqualTo(-1));
     }
 
+    [Test]
+    public void RunReplay_RejectsDisabledOrGappedDigestRecording()
+    {
+        var (_, session) = S4DeployTruthTests.BuildSession("s7");
+        var zeroTickHost = new CrowdSimulationRuntime();
+        Bind(zeroTickHost, session);
+        var zeroTickEx = Assert.Throws<InvalidOperationException>(() => zeroTickHost.RunReplay());
+        Assert.That(zeroTickEx!.Message, Does.Contain("尚未推进任何 tick"));
+
+        session.ComputeDigest = false;
+        var host = new CrowdSimulationRuntime();
+        Bind(host, session);
+
+        for (int i = 0; i < 4; i++) host.Tick();
+
+        Assert.That(HashCount(host), Is.EqualTo(0));
+        var disabledEx = Assert.Throws<InvalidOperationException>(() => host.RunReplay());
+        Assert.That(disabledEx!.Message, Does.Contain("ComputeDigest=false"));
+
+        session.ComputeDigest = true;
+        Assert.Throws<InvalidOperationException>(() => host.RunReplay());
+
+        host.Tick();
+        Assert.That(HashCount(host), Is.EqualTo(1));
+        Assert.Throws<InvalidOperationException>(() => host.RunReplay());
+
+        var (_, gapSession) = S4DeployTruthTests.BuildSession("s7");
+        var gapHost = new CrowdSimulationRuntime();
+        Bind(gapHost, gapSession);
+        int capacity = HashTicks(gapHost).Length;
+        for (int i = 0; i < capacity; i++) gapHost.Tick();
+        gapSession.ComputeDigest = false;
+        gapHost.Tick();
+        gapSession.ComputeDigest = true;
+        gapHost.Tick();
+        Assert.That(HashCount(gapHost), Is.EqualTo(capacity));
+        var gapEx = Assert.Throws<InvalidOperationException>(() => gapHost.RunReplay());
+        Assert.That(gapEx!.Message, Does.Contain("存在断档"));
+    }
+
     private static void Bind(CrowdSimulationRuntime host, CrowdSimSession session)
     {
         var relations = TeamRelationTestHarness.Create(session.World);
