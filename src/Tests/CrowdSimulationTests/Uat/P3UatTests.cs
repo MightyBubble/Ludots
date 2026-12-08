@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Collections.Generic;
 using System.Linq;
 using Ludots.Core.CrowdSimulation;
@@ -44,7 +45,7 @@ public sealed class P3UatTests
         session.Presentation.HiddenTemplateTagId = 3;
         var host = new CrowdPlayerViewHost(null, CrowdPlayerViewConfig.Load(CrowdPlayerViewTests.ViewJson(), "player-view"));
         host.Bind(session);
-        var demo = new S4DeployDemoRuntime(null);
+        var demo = new CrowdSandboxRuntime(null);
         var input = new FrozenInputActionReader();
         var buffer = new uint[session.Units.Capacity];
         var errors = new List<string>();
@@ -76,7 +77,7 @@ public sealed class P3UatTests
         Assert.That(errors, Is.Empty, string.Join("\n", errors.Take(5)));
     }
 
-    private static void Press(CrowdPlayerViewHost host, CrowdSimSession session, S4DeployDemoRuntime demo, FrozenInputActionReader input, string action)
+    private static void Press(CrowdPlayerViewHost host, CrowdSimSession session, CrowdSandboxRuntime demo, FrozenInputActionReader input, string action)
     {
         input.Clear();
         input.SetActionState(action, System.Numerics.Vector3.One, true, true, false);

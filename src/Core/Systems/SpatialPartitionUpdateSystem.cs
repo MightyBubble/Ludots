@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Arch.Buffer;
 using Arch.Core;
@@ -8,6 +9,7 @@ using Ludots.Core.Mathematics;
 using Ludots.Core.Presentation.Components;
 using Ludots.Core.Spatial;
 using Ludots.Platform.Abstractions;
+using Schedulers;
 
 namespace Ludots.Core.Systems
 {
@@ -39,6 +41,9 @@ namespace Ludots.Core.Systems
             .WithNone<PresentationStaticTransform, SpatialPartitionExcluded, PresentationDestroyPending, SuspendedTag>();
 
         private readonly CommandBuffer _commandBuffer = new();
+        private Chunk[] _trackedChunks = Array.Empty<Chunk>();
+        private MoveScanJob[] _moveScanJobs = Array.Empty<MoveScanJob>();
+        private JobHandle[] _moveScanHandles = Array.Empty<JobHandle>();
 
         public SpatialPartitionUpdateSystem(World world, ISpatialPartitionWorld partition, WorldSizeSpec spec) : base(world)
         {
@@ -420,8 +425,25 @@ namespace Ludots.Core.Systems
         // the position stays inside the stored cell.
         private void MoveTracked()
         {
+            int chunkCount = 0;
             foreach (ref var chunk in World.Query(in _trackedQuery))
             {
+                if (chunkCount >= _trackedChunks.Length)
+                {
+                    Array.Resize(ref _trackedChunks, Math.Max(64, _trackedChunks.Length * 2));
+                }
+                _trackedChunks[chunkCount++] = chunk;
+            }
+
+            if (chunkCount >= 8 && World.SharedJobScheduler is { IsMainThread: true } scheduler)
+            {
+                MoveTrackedParallel(scheduler, chunkCount);
+                return;
+            }
+
+            for (int ci = 0; ci < chunkCount; ci++)
+            {
+                ref Chunk chunk = ref _trackedChunks[ci];
                 ref var entityFirst = ref chunk.Entity(0);
                 var positions = chunk.GetSpan<WorldPositionCm>();
                 var cellRefs = chunk.GetSpan<SpatialCellRef>();
@@ -443,6 +465,187 @@ namespace Ludots.Core.Systems
                             break;
                     }
                 }
+            }
+        }
+
+        private void MoveTrackedParallel(JobScheduler scheduler, int chunkCount)
+        {
+            int workers = Math.Min(Math.Clamp(Environment.ProcessorCount / 2, 2, 8), chunkCount);
+            if (_moveScanJobs.Length < workers)
+            {
+                var jobs = new MoveScanJob[workers];
+                for (int i = 0; i < _moveScanJobs.Length; i++) jobs[i] = _moveScanJobs[i];
+                for (int i = _moveScanJobs.Length; i < workers; i++) jobs[i] = new MoveScanJob();
+                _moveScanJobs = jobs;
+                _moveScanHandles = new JobHandle[workers];
+            }
+
+            int baseLen = chunkCount / workers;
+            int rem = chunkCount % workers;
+            int start = 0;
+            WorldSizeSpec spec = _spec;
+            for (int w = 0; w < workers; w++)
+            {
+                int len = baseLen + (w < rem ? 1 : 0);
+                var job = _moveScanJobs[w];
+                job.Chunks = _trackedChunks;
+                job.StartChunk = start;
+                job.EndChunk = start + len;
+                job.Spec = spec;
+                job.MoveCount = 0;
+                job.DirtyCount = 0;
+                _moveScanHandles[w] = scheduler.Schedule(job);
+                start += len;
+            }
+
+            scheduler.Flush();
+            for (int w = 0; w < workers; w++)
+            {
+                _moveScanHandles[w].Complete();
+            }
+
+            for (int w = 0; w < workers; w++)
+            {
+                var job = _moveScanJobs[w];
+                int moveCount = job.MoveCount;
+                int fallbackCount = job.DirtyCount;
+                int moveIndex = 0;
+                int dirtyIndex = 0;
+                while (moveIndex < moveCount || dirtyIndex < fallbackCount)
+                {
+                    bool takeMove = dirtyIndex >= fallbackCount;
+                    if (!takeMove && moveIndex < moveCount)
+                    {
+                        ref readonly FastMoveEntry nextMove = ref job.Moves[moveIndex];
+                        (int nextDirtyChunk, int nextDirtyRow) = job.DirtyEntries[dirtyIndex];
+                        takeMove = nextMove.ChunkIndex < nextDirtyChunk ||
+                                   (nextMove.ChunkIndex == nextDirtyChunk && nextMove.Row < nextDirtyRow);
+                    }
+
+                    if (takeMove)
+                    {
+                        ref readonly FastMoveEntry move = ref job.Moves[moveIndex++];
+                        _partition.Move(move.Entity, move.OldCellX, move.OldCellY, move.NewCellX, move.NewCellY);
+                        ref SpatialCellRef movedRef = ref _trackedChunks[move.ChunkIndex].GetSpan<SpatialCellRef>()[move.Row];
+                        movedRef.CellX = move.NewCellX;
+                        movedRef.CellY = move.NewCellY;
+                        continue;
+                    }
+
+                    (int ci, int row) = job.DirtyEntries[dirtyIndex++];
+                    ref Chunk chunk = ref _trackedChunks[ci];
+                    ref var entityFirst = ref chunk.Entity(0);
+                    var positions = chunk.GetSpan<WorldPositionCm>();
+                    var cellRefs = chunk.GetSpan<SpatialCellRef>();
+                    ref SpatialCellRef cellRef = ref cellRefs[row];
+                    Entity entity = Unsafe.Add(ref entityFirst, row);
+                    switch (cellRef.State)
+                    {
+                        case SpatialMembershipState.Uninitialized:
+                        case SpatialMembershipState.Active:
+                            SynchronizeTracked(_partition, in _spec, entity, in positions[row], ref cellRef, reactivateDeactivated: false);
+                            break;
+                        case SpatialMembershipState.Deactivated:
+                            break;
+                        default:
+                            ThrowInvalidMembershipState(entity, cellRef.State);
+                            break;
+                    }
+                }
+            }
+        }
+
+        private struct FastMoveEntry
+        {
+            public int ChunkIndex;
+            public int Row;
+            public Entity Entity;
+            public int OldCellX;
+            public int OldCellY;
+            public int NewCellX;
+            public int NewCellY;
+        }
+
+        private sealed class MoveScanJob : IJob
+        {
+            public Chunk[] Chunks = Array.Empty<Chunk>();
+            public int StartChunk;
+            public int EndChunk;
+            public WorldSizeSpec Spec;
+            public FastMoveEntry[] Moves = new FastMoveEntry[256];
+            public int MoveCount;
+            public (int ChunkIndex, int Row)[] DirtyEntries = new (int, int)[128];
+            public int DirtyCount;
+
+            public void Execute()
+            {
+                int cellSize = Spec.GridCellSizeCm;
+                WorldAabbCm bounds = Spec.Bounds;
+                int dirty = 0;
+                int moves = 0;
+                for (int ci = StartChunk; ci < EndChunk; ci++)
+                {
+                    ref Chunk chunk = ref Chunks[ci];
+                    int count = chunk.Count;
+                    ref Entity entityFirst = ref chunk.Entity(0);
+                    Span<WorldPositionCm> positions = chunk.GetSpan<WorldPositionCm>();
+                    Span<SpatialCellRef> cellRefs = chunk.GetSpan<SpatialCellRef>();
+                    for (int row = 0; row < count; row++)
+                    {
+                        ref readonly SpatialCellRef cellRef = ref cellRefs[row];
+                        SpatialMembershipState state = cellRef.State;
+                        if (state == SpatialMembershipState.Deactivated)
+                        {
+                            continue;
+                        }
+
+                        if (state != SpatialMembershipState.Active)
+                        {
+                            AddDirty(ci, row, ref dirty);
+                            continue;
+                        }
+
+                        WorldCmInt2 worldCm = positions[row].Value.ToWorldCmInt2();
+                        if (worldCm.X < bounds.Left || worldCm.X >= bounds.Right ||
+                            worldCm.Y < bounds.Top || worldCm.Y >= bounds.Bottom)
+                        {
+                            AddDirty(ci, row, ref dirty);
+                            continue;
+                        }
+
+                        (int cellX, int cellY) = WorldToCell(worldCm, cellSize);
+                        if (cellX != cellRef.CellX || cellY != cellRef.CellY)
+                        {
+                            Entity entity = Unsafe.Add(ref entityFirst, row);
+                            if (moves >= Moves.Length)
+                            {
+                                Array.Resize(ref Moves, Moves.Length * 2);
+                            }
+                            Moves[moves++] = new FastMoveEntry
+                            {
+                                ChunkIndex = ci,
+                                Row = row,
+                                Entity = entity,
+                                OldCellX = cellRef.CellX,
+                                OldCellY = cellRef.CellY,
+                                NewCellX = cellX,
+                                NewCellY = cellY,
+                            };
+                        }
+                    }
+                }
+                MoveCount = moves;
+                DirtyCount = dirty;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void AddDirty(int ci, int row, ref int dirty)
+            {
+                if (dirty >= DirtyEntries.Length)
+                {
+                    Array.Resize(ref DirtyEntries, DirtyEntries.Length * 2);
+                }
+                DirtyEntries[dirty++] = (ci, row);
             }
         }
 
@@ -526,8 +729,7 @@ namespace Ludots.Core.Systems
             (int nextCellX, int nextCellY) = WorldToCell(worldCm, spec.GridCellSizeCm);
             if (cellRef.CellX == nextCellX && cellRef.CellY == nextCellY) return;
 
-            partition.Remove(entity, cellRef.CellX, cellRef.CellY);
-            partition.Add(entity, nextCellX, nextCellY);
+            partition.Move(entity, cellRef.CellX, cellRef.CellY, nextCellX, nextCellY);
             cellRef.CellX = nextCellX;
             cellRef.CellY = nextCellY;
         }

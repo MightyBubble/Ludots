@@ -136,6 +136,10 @@ public sealed class CrowdSimSession
     /// <summary>为真时冲刷队列里 tick 已到的指令，不推进运动，也不增加 TickCount。现场 Submit 不受影响。</summary>
     public bool PlaybackHeld { get; set; }
     public int ScatterSeq { get; set; }
+    /// <summary>会话状态变更版本号：仿真推进、暂停期指令冲刷或结构挤出单位等都会递增。</summary>
+    public int StateRevision { get; private set; }
+
+    internal void MarkStateMutated() => StateRevision++;
 
     internal void SetAvoidHz(Fix64 hz) => AvoidHz = hz;
 
@@ -146,6 +150,7 @@ public sealed class CrowdSimSession
         Units.MaterializePending();
         Units.PlaybackStructuralChanges();
         SyncKernelMirror();
+        StateRevision++;
     }
 
     /// <summary>
@@ -327,6 +332,11 @@ public sealed class CrowdSimSession
     /// 打开后每 tick 用各自的 Mix 计算。自动回放武装时运行时从第一 tick 打开，回放会话复制同一开关。
     /// </summary>
     public bool DiagnosticDigest { get; set; }
+
+    /// <summary>
+    /// 是否在每 tick 末尾计算 <see cref="LastDigest"/>。默认开；无需对拍时可由宿主关闭。
+    /// </summary>
+    public bool ComputeDigest { get; set; } = true;
     public int SpawnSeq { get; set; }
     public int SpawnSkippedTotal { get; private set; }
     /// <summary>执行时该玩家没有单位、因而没有改任何组的全体己方下令条数。</summary>
@@ -457,11 +467,19 @@ public sealed class CrowdSimSession
             }
 
             TickCount++;
+            StateRevision++;
             Movement?.PublishMotion();
             Planner?.ProcessRefreshes(TickCount);
             telemetry.AddRefreshTicks(CrowdSimulationTelemetry.TakeTicks(ref mark));
-            LastDigest = CrowdSimChecksum.Compute(this);
-            checksum = LastDigest.Total;
+            if (ComputeDigest)
+            {
+                LastDigest = CrowdSimChecksum.Compute(this);
+                checksum = LastDigest.Total;
+            }
+            else
+            {
+                checksum = 0;
+            }
             telemetry.AddChecksumTicks(CrowdSimulationTelemetry.TakeTicks(ref mark));
             return true;
         }

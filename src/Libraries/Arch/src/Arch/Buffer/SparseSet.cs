@@ -32,6 +32,8 @@ internal readonly struct SparseEntity
 /// </summary>
 internal class SparseArray
 {
+    private bool _containsReferences;
+
     /// <summary>
     ///     Initializes a new instance of the <see cref="SparseArray"/> class
     ///     with the specified <see cref="ComponentType"/> and an optional initial <paramref name="capacity"/> (default: 64).
@@ -142,6 +144,10 @@ internal class SparseArray
     {
         lock (this)
         {
+            if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+            {
+                _containsReferences = true;
+            }
             GetArray<T>()[Entities[index]] = component;
         }
     }
@@ -164,7 +170,14 @@ internal class SparseArray
     /// </summary>
     public void Clear()
     {
-        Array.Fill(Entities, -1, 0, Entities.Length);
+        if (Size > 0)
+        {
+            Array.Fill(Entities, -1, 0, Entities.Length);
+            if (_containsReferences)
+            {
+                Array.Clear(Components, 0, Size);
+            }
+        }
         Size = 0;
     }
 }
@@ -189,7 +202,7 @@ internal class SparseSet
     public SparseSet(int capacity = 64)
     {
         Capacity = capacity;
-        Entities = new List<SparseEntity>();
+        Entities = new List<SparseEntity>(capacity);
 
         UsedSize = 0;
         Used = Array.Empty<int>();
@@ -241,7 +254,8 @@ internal class SparseSet
         {
             return;
         }
-        Array.Resize(ref Components, capacity + 1);
+        var newLength = Math.Max(4, MathExtensions.NextPowerOfTwo(capacity + 1));
+        Array.Resize(ref Components, newLength);
     }
 
     /// <summary>
@@ -252,11 +266,12 @@ internal class SparseSet
     private void EnsureUsedCapacity(int capacity)
     {
         // Resize UsedSize array.
-        if (capacity < UsedSize)
+        if (capacity <= Used.Length)
         {
             return;
         }
-        Array.Resize(ref Used, UsedSize + 1);
+        var newLength = Math.Max(4, MathExtensions.NextPowerOfTwo(capacity));
+        Array.Resize(ref Used, newLength);
     }
 
     /// <summary>
@@ -285,7 +300,7 @@ internal class SparseSet
 
     private void AddSparseArray(ComponentType type)
     {
-        Components[type.Id] = new SparseArray(type, type.Id);
+        Components[type.Id] = new SparseArray(type, Capacity);
 
         Used[UsedSize] = type.Id;
         UsedSize++;
@@ -389,9 +404,9 @@ internal class SparseSet
         Count = 0;
         Entities.Clear();
 
-        foreach (var sparset in Components)
+        for (var i = 0; i < UsedSize; i++)
         {
-            sparset?.Clear();
+            Components[Used[i]].Clear();
         }
     }
 }

@@ -85,30 +85,19 @@ public sealed partial class CrowdSimulationRuntime
             _presentation = loaded.Presentation;
         }
 
-        if (loaded.Tools != null && loaded.Rates != null && _deployDemo != null)
-        {
-            _deployDemo.UseDebugTools(loaded.Tools, loaded.Rates);
-        }
+        ResolvePresentationHost(_engine)?.ApplyLiveDebugConfig(loaded);
     }
 
     private void CommitDebugView(JsonObject document)
     {
         CrowdSimulationDebugViewConfig loaded = CrowdSimulationDebugViewConfig.Load(document, CrowdSimulationDebugViewPath);
         _debugView = loaded;
-        if (_engine == null
-            || _deployViewProjector == null
-            || _projectorSlot == null
-            || _deployInput is not S4DeployInputSystem input
-            || _deployPresentation is not S4DeployDemoPresentationSystem presented)
+        if (_engine == null)
         {
             return;
         }
 
-        var frame = new CrowdDebugViewFrame(loaded);
-        frame.BindEngine(_engine);
-        input.UseDebugView(frame);
-        presented.UseDebugView(frame);
-        _projectorSlot.Current = new S4DeployFrameProjector(_deployViewProjector, frame, () => _session);
+        ResolvePresentationHost(_engine)?.ApplyLiveDebugView(_engine, this, loaded);
     }
 
     private IReadOnlyList<CrowdSimulationAuthoringIssue> PreflightRebuild()
@@ -152,8 +141,7 @@ public sealed partial class CrowdSimulationRuntime
         string mapId = _focusedCrowdMapId ?? _activeMapId
             ?? throw new InvalidOperationException("没有聚焦的群体地图。");
         var id = new MapId(mapId);
-        ReleasePathPresentation(engine, id);
-        ReleaseDeployPresentation(engine, id);
+        ResolvePresentationHost(engine)?.Release(engine, this, id);
         Deactivate(engine);
         _configDto = null;
         _debug = null;

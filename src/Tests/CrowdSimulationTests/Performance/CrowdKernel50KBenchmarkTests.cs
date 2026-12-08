@@ -60,20 +60,20 @@ public sealed class CrowdKernel50KBenchmarkTests
         var watch = new Stopwatch();
         Advance(session, reference, watch, warmupTicks, null, null, null);
         // 1 分钟负载高于核数时，预热里的工人还压在平均上。等到它降下来再开窗，不把整段重跑一遍。
-        string loadAtWindow = File.ReadAllText("/proc/loadavg").Trim();
-        double load1 = Load1Minute(loadAtWindow);
+        string loadAtWindow = TryReadLinuxLoadAvg();
+        double load1 = loadAtWindow.Length > 0 ? Load1Minute(loadAtWindow) : 0d;
         int cores = Environment.ProcessorCount;
         var loadWait = Stopwatch.StartNew();
-        while (load1 > cores && loadWait.ElapsedMilliseconds < 180_000)
+        while (loadAtWindow.Length > 0 && load1 > cores && loadWait.ElapsedMilliseconds < 180_000)
         {
             Thread.Sleep(5000);
-            loadAtWindow = File.ReadAllText("/proc/loadavg").Trim();
+            loadAtWindow = TryReadLinuxLoadAvg();
             load1 = Load1Minute(loadAtWindow);
         }
 
         loadWait.Stop();
         Advance(session, reference, watch, measuredTicks, elapsed, phases, notes);
-        string loadAfter = File.ReadAllText("/proc/loadavg").Trim();
+        string loadAfter = TryReadLinuxLoadAvg();
         Assert.That(session.Units.Count, Is.EqualTo(units), "基准单位数");
         Assert.That(session.Fog, Is.Not.Null);
         Assert.That(session.Telemetry.FogRefreshes, Is.GreaterThan(0), "计时窗必须走过迷雾刷新");
@@ -129,13 +129,13 @@ public sealed class CrowdKernel50KBenchmarkTests
             terrainOverlay.Sync();
             steadySyncAlloc += GC.GetAllocatedBytesForCurrentThread() - syncBefore;
         }
-        string overlayLoadAtWindow = File.ReadAllText("/proc/loadavg").Trim();
-        double overlayLoad1 = Load1Minute(overlayLoadAtWindow);
+        string overlayLoadAtWindow = TryReadLinuxLoadAvg();
+        double overlayLoad1 = overlayLoadAtWindow.Length > 0 ? Load1Minute(overlayLoadAtWindow) : 0d;
         var overlayLoadWait = Stopwatch.StartNew();
-        while (overlayLoad1 > cores && overlayLoadWait.ElapsedMilliseconds < 180_000)
+        while (overlayLoadAtWindow.Length > 0 && overlayLoad1 > cores && overlayLoadWait.ElapsedMilliseconds < 180_000)
         {
             Thread.Sleep(5000);
-            overlayLoadAtWindow = File.ReadAllText("/proc/loadavg").Trim();
+            overlayLoadAtWindow = TryReadLinuxLoadAvg();
             overlayLoad1 = Load1Minute(overlayLoadAtWindow);
         }
 
@@ -182,6 +182,14 @@ public sealed class CrowdKernel50KBenchmarkTests
     }
 
     internal readonly record struct StressScenario(int Units, int WarmupTicks, int MeasuredTicks, double BudgetMs, JsonArray Script);
+
+    private static string TryReadLinuxLoadAvg()
+    {
+        const string path = "/proc/loadavg";
+        return OperatingSystem.IsLinux() && File.Exists(path)
+            ? File.ReadAllText(path).Trim()
+            : string.Empty;
+    }
 
     internal static StressScenario LoadScenario()
     {

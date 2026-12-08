@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using CrowdSimulationUiMod.Systems;
 using CrowdSimulationUiMod.UI;
 using Ludots.Core.Engine;
@@ -11,6 +12,7 @@ public sealed class CrowdSimulationUiModEntry : IMod
     private const string InstalledKey = "CrowdSimulationUiMod.Installed";
     public const string MarkupPath = "assets/CrowdSimulationUi/hud.html";
     public const string StyleSheetPath = "assets/CrowdSimulationUi/hud.css";
+    private CrowdMapPresentationHost? _presentationHost;
 
     public void OnLoad(IModContext context)
     {
@@ -23,13 +25,18 @@ public sealed class CrowdSimulationUiModEntry : IMod
             if (engine == null) return Task.CompletedTask;
             if (engine.GlobalContext.TryGetValue(InstalledKey, out object? installed) && installed is true) return Task.CompletedTask;
             engine.GlobalContext[InstalledKey] = true;
-            engine.RegisterPresentationSystem(new CrowdHudPresentationSystem(engine, new CrowdHudController(settings, html, css)));
+            var presentationHost = new CrowdMapPresentationHost();
+            _presentationHost = presentationHost;
+            engine.SetService(CoreServiceKeys.CrowdMapPresentationHost, presentationHost);
+            engine.RegisterPresentationSystem(new CrowdHudPresentationSystem(engine, new CrowdHudController(settings, html, css, presentationHost)));
             return Task.CompletedTask;
         });
     }
 
     public void OnUnload()
     {
+        _presentationHost?.Dispose();
+        _presentationHost = null;
     }
 
     private static string ReadText(IModContext context, string relativePath)

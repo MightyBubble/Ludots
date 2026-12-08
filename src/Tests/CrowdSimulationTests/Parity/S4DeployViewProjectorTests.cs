@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System;
 using System.Linq;
 using Ludots.Core.CrowdSimulation.Fog;
@@ -53,12 +54,12 @@ public class S4DeployViewProjectorTests
             Reached = 1,
         };
 
-        var demo = new S4DeployDemoRuntime(null!);
+        var demo = new CrowdSandboxRuntime(null!);
         demo.EnqueueCycleView();
         demo.Tick();
         Assert.That(demo.ViewMode, Is.EqualTo(1));
 
-        var projector = new S4DeployDemoViewProjector(demo, () => session);
+        var projector = new CrowdSandboxViewProjector(demo, () => session);
         var buffer = new GlobalFieldVisualBuffer(recordCapacity: 4, cellCapacity: 1 << 18, dirtyRectCapacity: 4);
         buffer.BeginFrame();
         projector.Project(buffer);
@@ -68,7 +69,7 @@ public class S4DeployViewProjectorTests
         Assert.That(active[0].Descriptor.Id.Kind, Is.EqualTo(GlobalFieldVisualKind.Walkable));
         Assert.That(active[0].CellCount, Is.GreaterThan(0));
         Assert.That(projector.WalkableNavPending, Is.False);
-        Assert.That(S4DeployDemoPresentationSystem.NavVariantPending(session, demo.ViewMode), Is.False);
+        Assert.That(CrowdSandboxPresentationSystem.NavVariantPending(session, demo.ViewMode), Is.False);
     }
 
     [Test]
@@ -78,7 +79,7 @@ public class S4DeployViewProjectorTests
         using (service)
         {
             Assert.That(session.Navs.ContainsKey(beliefId), Is.False);
-            var wire = new S4DeployNavWireframe();
+            var wire = new CrowdSandboxNavWireframe();
             Assert.That(wire.TryProject(session, out bool pending, out bool rebuilt), Is.True);
             Assert.That(pending, Is.False);
             Assert.That(rebuilt, Is.True);
@@ -121,10 +122,10 @@ public class S4DeployViewProjectorTests
         int misses = session.NavTileCache.Misses;
         Assert.That(variants, Is.EqualTo(0));
 
-        var demo = new S4DeployDemoRuntime(null!);
+        var demo = new CrowdSandboxRuntime(null!);
         demo.EnqueueCycleView();
         demo.Tick();
-        var projector = new S4DeployDemoViewProjector(demo, () => session);
+        var projector = new CrowdSandboxViewProjector(demo, () => session);
         var buffer = new GlobalFieldVisualBuffer(recordCapacity: 4, cellCapacity: 1 << 18, dirtyRectCapacity: 4);
         buffer.BeginFrame();
         projector.Project(buffer);
@@ -132,13 +133,13 @@ public class S4DeployViewProjectorTests
         Assert.That(session.NavTileCache.Hits, Is.EqualTo(hits));
         Assert.That(session.NavTileCache.Misses, Is.EqualTo(misses));
 
-        var wire = new S4DeployNavWireframe();
+        var wire = new CrowdSandboxNavWireframe();
         Assert.That(wire.TryProject(session, out bool pending, out bool rebuilt), Is.False);
         Assert.That(session.Beliefs.VariantCount(), Is.EqualTo(variants));
         Assert.That(session.NavTileCache.Hits, Is.EqualTo(hits));
         Assert.That(session.NavTileCache.Misses, Is.EqualTo(misses));
         Assert.That(projector.WalkableNavPending, Is.True);
-        Assert.That(S4DeployDemoPresentationSystem.NavVariantPending(session, demo.ViewMode), Is.True);
+        Assert.That(CrowdSandboxPresentationSystem.NavVariantPending(session, demo.ViewMode), Is.True);
         Assert.That(pending, Is.True);
         Assert.That(rebuilt, Is.False);
         Assert.That(wire.HasCache, Is.False);

@@ -5,7 +5,9 @@ using Ludots.Core.EntityCollections;
 using Ludots.Core.Gameplay.Components;
 using Ludots.Core.Gameplay.GAS.Components;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 public static class CrowdPlayerSelection
 {

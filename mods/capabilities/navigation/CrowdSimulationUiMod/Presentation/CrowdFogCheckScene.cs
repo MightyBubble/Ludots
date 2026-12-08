@@ -3,7 +3,9 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Ludots.Core.Config;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 玩家视图迷雾核对场景。坐标和模板与回归夹具同一套含义；

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Ludots.Core.Presentation.Components;
 using Ludots.Platform.Abstractions;
 using Ludots.Core.Presentation.Rendering;
@@ -24,8 +25,13 @@ namespace Ludots.Core.Presentation.Rendering
         private int _staticMeshDeltaItemCount;
         private int _staticMeshRemovedStableIdCount;
         private int _staticBaseCount;
+        private int _staticBaseStaticMeshLaneItemCount;
+        private int _staticBaseSkinnedLaneItemCount;
+        private bool _hasIndexedStaticInTransientSegment;
+        private PrimitiveDrawItem[]? _directTransientSource;
+        private int _directTransientCount;
 
-        public int Count => _count;
+        public int Count => _directTransientSource != null ? _directTransientCount : _count;
         public int StaticBaseCount => _staticBaseCount;
         public int Capacity => _buffer.Length;
         public int Revision => _revision;
@@ -47,6 +53,7 @@ namespace Ludots.Core.Presentation.Rendering
 
         public bool TryAdd(in PrimitiveDrawItem item)
         {
+            MaterializeDirectTransientSourceIfNeeded();
             if (_count >= _buffer.Length)
             {
                 DroppedSinceClear++;
@@ -60,6 +67,7 @@ namespace Ludots.Core.Presentation.Rendering
 
         public void Add(in PrimitiveDrawItem item)
         {
+            MaterializeDirectTransientSourceIfNeeded();
             if (_count >= _buffer.Length)
             {
                 throw CreateOverflowException(item.StableId, item.RenderPath);
@@ -81,17 +89,31 @@ namespace Ludots.Core.Presentation.Rendering
             if (item.RenderPath.IsStaticInstanceLane())
             {
                 _staticMeshLaneItemCount++;
-                if (slot < _staticBaseCount ||
-                    !_staticSlotByStableId.TryGetValue(item.StableId, out int mappedSlot) ||
-                    mappedSlot >= _staticBaseCount)
+                if (item.Mobility != VisualMobility.Movable)
                 {
-                    _staticSlotByStableId[item.StableId] = slot;
+                    if (_staticBaseCount == 0 ||
+                        slot < _staticBaseCount ||
+                        !_staticSlotByStableId.TryGetValue(item.StableId, out int mappedSlot) ||
+                        mappedSlot >= _staticBaseCount)
+                    {
+                        _staticSlotByStableId[item.StableId] = slot;
+                    }
+
+                    if (slot >= _staticBaseCount)
+                    {
+                        _hasIndexedStaticInTransientSegment = true;
+                    }
                 }
             }
             else if (item.RenderPath.IsSkinnedLane())
             {
                 _skinnedLaneItemCount++;
             }
+        }
+
+        private static bool IsIndexedStaticInstance(in PrimitiveDrawItem item)
+        {
+            return item.RenderPath.IsStaticInstanceLane() && item.Mobility != VisualMobility.Movable;
         }
 
         public void ApplyStaticMeshDelta(
@@ -107,10 +129,10 @@ namespace Ludots.Core.Presentation.Rendering
             for (int i = 0; i < changedItems.Length; i++)
             {
                 ref readonly PrimitiveDrawItem item = ref changedItems[i];
-                if (!item.RenderPath.IsStaticInstanceLane())
+                if (!IsIndexedStaticInstance(in item))
                 {
                     throw new InvalidOperationException(
-                        $"ApplyStaticMeshDelta received a non-static-instance-lane item stableId={item.StableId}, renderPath={item.RenderPath}.");
+                        $"ApplyStaticMeshDelta received a non-static-instance-lane item stableId={item.StableId}, renderPath={item.RenderPath}, mobility={item.Mobility}.");
                 }
 
                 bool keep = !visibleOnly || item.Visibility == VisualVisibility.Visible;
@@ -131,7 +153,7 @@ namespace Ludots.Core.Presentation.Rendering
                 }
             }
 
-            _staticBaseCount = _count;
+            MarkStaticProjectionBoundary();
         }
 
         private void RemoveStaticMeshInstance(int stableId)
@@ -148,7 +170,7 @@ namespace Ludots.Core.Presentation.Rendering
             {
                 PrimitiveDrawItem moved = _buffer[last];
                 _buffer[slot] = moved;
-                if (moved.RenderPath.IsStaticInstanceLane())
+                if (IsIndexedStaticInstance(in moved))
                 {
                     _staticSlotByStableId[moved.StableId] = slot;
                 }
@@ -158,7 +180,10 @@ namespace Ludots.Core.Presentation.Rendering
             _count = last;
         }
 
-        public ReadOnlySpan<PrimitiveDrawItem> GetSpan() => new ReadOnlySpan<PrimitiveDrawItem>(_buffer, 0, _count);
+        public ReadOnlySpan<PrimitiveDrawItem> GetSpan() =>
+            _directTransientSource != null
+                ? new ReadOnlySpan<PrimitiveDrawItem>(_directTransientSource, 0, _directTransientCount)
+                : new ReadOnlySpan<PrimitiveDrawItem>(_buffer, 0, _count);
 
         public ReadOnlySpan<PrimitiveDrawItem> GetStaticMeshDeltaItems() =>
             new ReadOnlySpan<PrimitiveDrawItem>(_staticMeshDeltaItems, 0, _staticMeshDeltaItemCount);
@@ -204,6 +229,11 @@ namespace Ludots.Core.Presentation.Rendering
         {
             _count = 0;
             _staticBaseCount = 0;
+            _staticBaseStaticMeshLaneItemCount = 0;
+            _staticBaseSkinnedLaneItemCount = 0;
+            _hasIndexedStaticInTransientSegment = false;
+            _directTransientSource = null;
+            _directTransientCount = 0;
             _staticSlotByStableId.Clear();
             _staticMeshLaneItemCount = 0;
             _skinnedLaneItemCount = 0;
@@ -215,30 +245,103 @@ namespace Ludots.Core.Presentation.Rendering
 
         public void ClearTransientProjection()
         {
-            for (int i = _staticBaseCount; i < _count; i++)
+            if (_directTransientSource != null)
             {
-                if (_buffer[i].RenderPath.IsStaticInstanceLane())
+                _directTransientSource = null;
+                _directTransientCount = 0;
+                _staticMeshLaneItemCount = _staticBaseStaticMeshLaneItemCount;
+                _skinnedLaneItemCount = _staticBaseSkinnedLaneItemCount;
+                return;
+            }
+
+            int transientCount = _count - _staticBaseCount;
+            if (transientCount <= 0)
+            {
+                return;
+            }
+
+            if (_hasIndexedStaticInTransientSegment)
+            {
+                for (int i = _staticBaseCount; i < _count; i++)
                 {
-                    _staticMeshLaneItemCount--;
-                    if (_staticSlotByStableId.TryGetValue(_buffer[i].StableId, out int slot) && slot == i)
+                    if (IsIndexedStaticInstance(in _buffer[i]) &&
+                        _staticSlotByStableId.TryGetValue(_buffer[i].StableId, out int slot) &&
+                        slot == i)
                     {
                         _staticSlotByStableId.Remove(_buffer[i].StableId);
                     }
                 }
-                else if (_buffer[i].RenderPath.IsSkinnedLane())
-                {
-                    _skinnedLaneItemCount--;
-                }
 
-                _buffer[i] = default;
+                _hasIndexedStaticInTransientSegment = false;
             }
 
+            if (RuntimeHelpers.IsReferenceOrContainsReferences<PrimitiveDrawItem>())
+            {
+                Array.Clear(_buffer, _staticBaseCount, transientCount);
+            }
             _count = _staticBaseCount;
+            _staticMeshLaneItemCount = _staticBaseStaticMeshLaneItemCount;
+            _skinnedLaneItemCount = _staticBaseSkinnedLaneItemCount;
+        }
+
+        internal Span<PrimitiveDrawItem> ReserveTransientMovableSpan(int count, int staticMeshLaneCount)
+        {
+            MaterializeDirectTransientSourceIfNeeded();
+            if (count <= 0)
+            {
+                return Span<PrimitiveDrawItem>.Empty;
+            }
+
+            if (_count + count > _buffer.Length)
+            {
+                throw CreateOverflowException(0, VisualRenderPath.None);
+            }
+
+            int start = _count;
+            _count += count;
+            _staticMeshLaneItemCount += staticMeshLaneCount;
+            return _buffer.AsSpan(start, count);
         }
 
         public void MarkStaticProjectionBoundary()
         {
+            _directTransientSource = null;
+            _directTransientCount = 0;
             _staticBaseCount = _count;
+            _staticBaseStaticMeshLaneItemCount = _staticMeshLaneItemCount;
+            _staticBaseSkinnedLaneItemCount = _skinnedLaneItemCount;
+            _hasIndexedStaticInTransientSegment = false;
+        }
+
+        internal bool TryBindZeroCopyTransientMovableSource(PrimitiveDrawItem[] source, int count, int staticMeshLaneCount)
+        {
+            if (_staticBaseCount != 0 || _count != 0 || count > _buffer.Length)
+            {
+                return false;
+            }
+
+            _directTransientSource = source;
+            _directTransientCount = count;
+            _staticMeshLaneItemCount = staticMeshLaneCount;
+            return true;
+        }
+
+        private void MaterializeDirectTransientSourceIfNeeded()
+        {
+            if (_directTransientSource == null)
+            {
+                return;
+            }
+
+            int count = _directTransientCount;
+            PrimitiveDrawItem[] source = _directTransientSource;
+            _directTransientSource = null;
+            _directTransientCount = 0;
+            if (count > 0)
+            {
+                source.AsSpan(0, count).CopyTo(_buffer.AsSpan(0, count));
+                _count = count;
+            }
         }
     }
 }

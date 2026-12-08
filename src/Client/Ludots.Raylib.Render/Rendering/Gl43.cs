@@ -210,6 +210,9 @@ internal static unsafe class Gl43
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     public delegate void EnableVertexAttribArrayDelegate(uint index);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    public delegate void DisableVertexAttribArrayDelegate(uint index);
     public delegate void VertexAttrib4fDelegate(uint index, float x, float y, float z, float w);
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -274,6 +277,7 @@ internal static unsafe class Gl43
     public static ViewportDelegate Viewport = null!;
     public static VertexAttribPointerDelegate VertexAttribPointer = null!;
     public static EnableVertexAttribArrayDelegate EnableVertexAttribArray = null!;
+    public static DisableVertexAttribArrayDelegate DisableVertexAttribArray = null!;
     public static VertexAttrib4fDelegate VertexAttrib4f = null!;
     public static DisableDelegate Disable = null!;
     public static EnableDelegate Enable = null!;
@@ -464,6 +468,7 @@ internal static unsafe class Gl43
         Viewport = Marshal.GetDelegateForFunctionPointer<ViewportDelegate>(Require(resolve, "glViewport"));
         VertexAttribPointer = Marshal.GetDelegateForFunctionPointer<VertexAttribPointerDelegate>(Require(resolve, "glVertexAttribPointer"));
         EnableVertexAttribArray = Marshal.GetDelegateForFunctionPointer<EnableVertexAttribArrayDelegate>(Require(resolve, "glEnableVertexAttribArray"));
+        DisableVertexAttribArray = Marshal.GetDelegateForFunctionPointer<DisableVertexAttribArrayDelegate>(Require(resolve, "glDisableVertexAttribArray"));
         VertexAttrib4f = Marshal.GetDelegateForFunctionPointer<VertexAttrib4fDelegate>(Require(resolve, "glVertexAttrib4f"));
         Disable = Marshal.GetDelegateForFunctionPointer<DisableDelegate>(Require(resolve, "glDisable"));
         Enable = Marshal.GetDelegateForFunctionPointer<EnableDelegate>(Require(resolve, "glEnable"));

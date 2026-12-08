@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Reflection;
 using System.Text.Json.Nodes;
 using Arch.Core;
@@ -141,7 +142,7 @@ public sealed class CrowdReplayInteractiveDiagnosticTests
         using var engine = new GameEngine();
         engine.SetService(CoreServiceKeys.CrowdSimulationSession, session);
         engine.SetService(CoreServiceKeys.CrowdSimulationRuntime, host);
-        var demo = new S4DeployDemoRuntime(engine);
+        var demo = new CrowdSandboxRuntime(engine);
         int unitsBeforeStress = -1;
         int guard = Ticks * 4000;
         while (session.TickCount < Ticks)

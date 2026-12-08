@@ -6,6 +6,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Arch.Buffer;
 using Arch.Core;
+using Arch.Core.Extensions.Dangerous;
+using Arch.LowLevel.Jagged;
 using Ludots.Core.Components;
 using Ludots.Core.Mathematics;
 using Ludots.Core.Gameplay.Camera;
@@ -17,6 +19,7 @@ using Ludots.Core.Presentation.Presenters;
 using Ludots.Core.Scripting;
 using Ludots.Core.Spatial;
 using Ludots.Platform.Abstractions;
+using Schedulers;
 
 namespace Ludots.Core.Systems
 {
@@ -27,6 +30,8 @@ namespace Ludots.Core.Systems
         private const float DynamicHysteresisDisplacementSqCm =
             DynamicHysteresisDisplacementCm * DynamicHysteresisDisplacementCm;
         private const float SpatialRefreshTargetDriftSqCm = 64f * 64f;
+        private const int MinDynamicEntitiesForSpatialBypass = 64;
+        private const double FullCoverageSpatialBypassRatio = 0.55d;
 
         private static readonly QueryDescription _presentationStateQuery = new QueryDescription()
             .WithAll<PresentationFrameState>();
@@ -183,9 +188,19 @@ namespace Ludots.Core.Systems
         private int _frameCounter;
         private int _lastSpatialRefreshFrameId = int.MinValue / 2;
         private bool _spatialCandidatesFresh;
+        private bool _spatialCandidatesBypassed;
+        private bool _hasDynamicEntityBounds;
+        private int _lastDynamicEntityCount;
+        private float _dynamicEntityMinX;
+        private float _dynamicEntityMaxX;
+        private float _dynamicEntityMinY;
+        private float _dynamicEntityMaxY;
         private bool _dynamicHysteresisActive;
         private readonly int _hysteresisOwnerToken = System.Threading.Interlocked.Increment(ref _nextHysteresisOwnerToken);
         private static int _nextHysteresisOwnerToken;
+        private Chunk[] _dynamicDefaultChunks = Array.Empty<Chunk>();
+        private DefaultVisualCullJob[] _defaultCullJobs = Array.Empty<DefaultVisualCullJob>();
+        private JobHandle[] _defaultCullHandles = Array.Empty<JobHandle>();
 
         public CameraCullingDebugState DebugState { get; } = new CameraCullingDebugState();
 
@@ -310,6 +325,7 @@ namespace Ludots.Core.Systems
             _passHasSpatialFrameCameraState = new bool[count];
             _passSpatialCameraStableSinceFrame = new int[count];
             _spatialCandidatesFresh = false;
+            _spatialCandidatesBypassed = false;
         }
 
         public override void Update(in float dt)
@@ -439,6 +455,8 @@ namespace Ludots.Core.Systems
 
             bool hasDynamicCullWork = HasDynamicCullWork();
             bool singleBinding = _presentBindingPasses.Count == 1;
+            bool bypassSpatialCandidates = hasDynamicCullWork && ShouldBypassSpatialCandidates(in queryBounds);
+            bool spatialModeChanged = _spatialCandidatesBypassed != bypassSpatialCandidates;
             bool spatialFrameCameraMoved = SpatialRefreshFrameCameraDiffers(passIndex, in cameraState, aspectRatio);
             if (spatialFrameCameraMoved)
             {
@@ -455,20 +473,42 @@ namespace Ludots.Core.Systems
                     aspectRatio);
             bool spatialRefreshDue = !singleBinding ||
                                      !_spatialCandidatesFresh ||
+                                     spatialModeChanged ||
                                      !spatialCadenceEngaged ||
                                      spatialDriftSinceRefresh ||
                                      (_frameCounter - _lastSpatialRefreshFrameId) >= SpatialQueryIntervalFrames;
             if (hasDynamicCullWork && spatialRefreshDue)
             {
-                long spatialQueryStart = Stopwatch.GetTimestamp();
-                RefreshSpatialCandidates(in queryBounds);
-                spatialQueryMs += ElapsedMs(spatialQueryStart);
-                RecordSpatialRefresh(passIndex, in cameraState, aspectRatio);
+                if (bypassSpatialCandidates)
+                {
+                    if (_spatialCandidates.Count != 0)
+                    {
+                        _spatialCandidates.Clear();
+                    }
+
+                    _spatialCandidatesBypassed = true;
+                    RecordSpatialRefresh(passIndex, in cameraState, aspectRatio);
+                }
+                else
+                {
+                    long spatialQueryStart = Stopwatch.GetTimestamp();
+                    RefreshSpatialCandidates(in queryBounds);
+                    spatialQueryMs += ElapsedMs(spatialQueryStart);
+                    _spatialCandidatesBypassed = false;
+                    RecordSpatialRefresh(passIndex, in cameraState, aspectRatio);
+                }
             }
-            else if (!hasDynamicCullWork && _spatialCandidates.Count != 0)
+            else if (!hasDynamicCullWork)
             {
-                _spatialCandidates.Clear();
+                if (_spatialCandidates.Count != 0)
+                {
+                    _spatialCandidates.Clear();
+                }
+
                 _spatialCandidatesFresh = false;
+                _spatialCandidatesBypassed = false;
+                _hasDynamicEntityBounds = false;
+                _lastDynamicEntityCount = 0;
             }
 
             float tx = target.X;
@@ -528,16 +568,29 @@ namespace Ludots.Core.Systems
                 // candidates and viewport are known to still match the anchor's evaluation.
                 _dynamicHysteresisActive = singleBinding && _spatialCandidatesFresh && !spatialRefreshDue;
                 long dynamicProcessStart = Stopwatch.GetTimestamp();
-                ProcessVisualBoundsLod(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, VisualBoundsLodQuery, useSpatialGate: true);
-                ProcessVisualBounds(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, VisualBoundsQuery, useSpatialGate: true);
-                ProcessVisualLod(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, VisualLodQuery, useSpatialGate: true);
-                ProcessVisualDefault(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, VisualDefaultQuery, useSpatialGate: true);
-                ProcessNoVisual(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, NoVisualQuery, useSpatialGate: true);
-                ProcessVisualBoundsLod(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedVisualBoundsLodQuery, useSpatialGate: false);
-                ProcessVisualBounds(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedVisualBoundsQuery, useSpatialGate: false);
-                ProcessVisualLod(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedVisualLodQuery, useSpatialGate: false);
-                ProcessVisualDefault(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedVisualDefaultQuery, useSpatialGate: false);
-                ProcessNoVisual(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedNoVisualQuery, useSpatialGate: false);
+                bool useSpatialGate = !bypassSpatialCandidates;
+                bool requireActiveSpatialMembership = bypassSpatialCandidates;
+                bool trackBounds = !_unionPass;
+                var dynamicBounds = new DynamicEntityBoundsTracker();
+                ProcessVisualBoundsLod(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, VisualBoundsLodQuery, useSpatialGate, requireActiveSpatialMembership, trackBounds, ref dynamicBounds);
+                ProcessVisualBounds(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, VisualBoundsQuery, useSpatialGate, requireActiveSpatialMembership, trackBounds, ref dynamicBounds);
+                ProcessVisualLod(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, VisualLodQuery, useSpatialGate, requireActiveSpatialMembership, trackBounds, ref dynamicBounds);
+                ProcessVisualDefault(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, VisualDefaultQuery, useSpatialGate, requireActiveSpatialMembership, trackBounds, ref dynamicBounds);
+                ProcessNoVisual(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, NoVisualQuery, useSpatialGate, requireActiveSpatialMembership, trackBounds, ref dynamicBounds);
+                ProcessVisualBoundsLod(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedVisualBoundsLodQuery, useSpatialGate: false, requireActiveSpatialMembership: false, trackBounds: false, ref dynamicBounds);
+                ProcessVisualBounds(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedVisualBoundsQuery, useSpatialGate: false, requireActiveSpatialMembership: false, trackBounds: false, ref dynamicBounds);
+                ProcessVisualLod(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedVisualLodQuery, useSpatialGate: false, requireActiveSpatialMembership: false, trackBounds: false, ref dynamicBounds);
+                ProcessVisualDefault(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedVisualDefaultQuery, useSpatialGate: false, requireActiveSpatialMembership: false, trackBounds: false, ref dynamicBounds);
+                ProcessNoVisual(in queryBounds, target, distanceCm, tx, ty, highSq, medSq, lowSq2, ref unionVisibleCount, SpatialExcludedNoVisualQuery, useSpatialGate: false, requireActiveSpatialMembership: false, trackBounds: false, ref dynamicBounds);
+                if (trackBounds)
+                {
+                    _lastDynamicEntityCount = dynamicBounds.Count;
+                    _hasDynamicEntityBounds = dynamicBounds.Count > 0;
+                    _dynamicEntityMinX = dynamicBounds.MinX;
+                    _dynamicEntityMaxX = dynamicBounds.MaxX;
+                    _dynamicEntityMinY = dynamicBounds.MinY;
+                    _dynamicEntityMaxY = dynamicBounds.MaxY;
+                }
                 dynamicProcessMs += ElapsedMs(dynamicProcessStart);
                 _dynamicHysteresisActive = false;
             }
@@ -778,6 +831,45 @@ namespace Ludots.Core.Systems
         {
             return px >= queryBounds.Left && px <= queryBounds.Right &&
                    py >= queryBounds.Top && py <= queryBounds.Bottom;
+        }
+
+        private bool ShouldBypassSpatialCandidates(in WorldAabbCm queryBounds)
+        {
+            if (_spatial is not SpatialQueryService ||
+                !_hasDynamicEntityBounds ||
+                _lastDynamicEntityCount < MinDynamicEntitiesForSpatialBypass)
+            {
+                return false;
+            }
+
+            double spanX = (double)_dynamicEntityMaxX - _dynamicEntityMinX;
+            double spanY = (double)_dynamicEntityMaxY - _dynamicEntityMinY;
+            double overlapX = Math.Max(0d, Math.Min((double)queryBounds.Right, _dynamicEntityMaxX) - Math.Max((double)queryBounds.Left, _dynamicEntityMinX));
+            double overlapY = Math.Max(0d, Math.Min((double)queryBounds.Bottom, _dynamicEntityMaxY) - Math.Max((double)queryBounds.Top, _dynamicEntityMinY));
+
+            if (spanX > 0d && spanY > 0d)
+            {
+                return (overlapX * overlapY) >= (spanX * spanY * FullCoverageSpatialBypassRatio);
+            }
+
+            if (spanX > 0d)
+            {
+                return queryBounds.Top <= _dynamicEntityMinY &&
+                       queryBounds.Bottom >= _dynamicEntityMaxY &&
+                       overlapX >= (spanX * FullCoverageSpatialBypassRatio);
+            }
+
+            if (spanY > 0d)
+            {
+                return queryBounds.Left <= _dynamicEntityMinX &&
+                       queryBounds.Right >= _dynamicEntityMaxX &&
+                       overlapY >= (spanY * FullCoverageSpatialBypassRatio);
+            }
+
+            return queryBounds.Left <= _dynamicEntityMinX &&
+                   queryBounds.Right >= _dynamicEntityMaxX &&
+                   queryBounds.Top <= _dynamicEntityMinY &&
+                   queryBounds.Bottom >= _dynamicEntityMaxY;
         }
 
         private void RefreshSpatialCandidates(in WorldAabbCm queryBounds)
@@ -1261,7 +1353,10 @@ namespace Ludots.Core.Systems
             float lowSq2,
             ref int visibleCount,
             in QueryDescription query,
-            bool useSpatialGate)
+            bool useSpatialGate,
+            bool requireActiveSpatialMembership,
+            bool trackBounds,
+            ref DynamicEntityBoundsTracker dynamicBounds)
         {
             foreach (ref var chunk in World.Query(in query))
             {
@@ -1275,9 +1370,26 @@ namespace Ludots.Core.Systems
                 var payloads = hasPayloads
                     ? chunk.GetSpan<PresentationOwnerHasPresenterPayload>()
                     : default;
+                bool hasSpatialCellRefs = requireActiveSpatialMembership && chunk.Has<SpatialCellRef>();
+                var spatialCellRefs = hasSpatialCellRefs
+                    ? chunk.GetSpan<SpatialCellRef>()
+                    : default;
                 foreach (var index in chunk)
                 {
                     Entity entity = Unsafe.Add(ref entityFirst, index);
+                    if (requireActiveSpatialMembership &&
+                        (!hasSpatialCellRefs || spatialCellRefs[index].State != SpatialMembershipState.Active))
+                    {
+                        ForceCull(entity, ref culls[index]);
+                        continue;
+                    }
+
+                    if (trackBounds)
+                    {
+                        var positionCm = positions[index].Value;
+                        dynamicBounds.Observe(positionCm.X.ToFloat(), positionCm.Y.ToFloat());
+                    }
+
                     ProcessEntity(
                         entity,
                         ref culls[index],
@@ -1313,7 +1425,10 @@ namespace Ludots.Core.Systems
             float lowSq2,
             ref int visibleCount,
             in QueryDescription query,
-            bool useSpatialGate)
+            bool useSpatialGate,
+            bool requireActiveSpatialMembership,
+            bool trackBounds,
+            ref DynamicEntityBoundsTracker dynamicBounds)
         {
             foreach (ref var chunk in World.Query(in query))
             {
@@ -1326,9 +1441,26 @@ namespace Ludots.Core.Systems
                 var payloads = hasPayloads
                     ? chunk.GetSpan<PresentationOwnerHasPresenterPayload>()
                     : default;
+                bool hasSpatialCellRefs = requireActiveSpatialMembership && chunk.Has<SpatialCellRef>();
+                var spatialCellRefs = hasSpatialCellRefs
+                    ? chunk.GetSpan<SpatialCellRef>()
+                    : default;
                 foreach (var index in chunk)
                 {
                     Entity entity = Unsafe.Add(ref entityFirst, index);
+                    if (requireActiveSpatialMembership &&
+                        (!hasSpatialCellRefs || spatialCellRefs[index].State != SpatialMembershipState.Active))
+                    {
+                        ForceCull(entity, ref culls[index]);
+                        continue;
+                    }
+
+                    if (trackBounds)
+                    {
+                        var positionCm = positions[index].Value;
+                        dynamicBounds.Observe(positionCm.X.ToFloat(), positionCm.Y.ToFloat());
+                    }
+
                     ProcessEntity(
                         entity,
                         ref culls[index],
@@ -1364,7 +1496,10 @@ namespace Ludots.Core.Systems
             float lowSq2,
             ref int visibleCount,
             in QueryDescription query,
-            bool useSpatialGate)
+            bool useSpatialGate,
+            bool requireActiveSpatialMembership,
+            bool trackBounds,
+            ref DynamicEntityBoundsTracker dynamicBounds)
         {
             foreach (ref var chunk in World.Query(in query))
             {
@@ -1377,9 +1512,26 @@ namespace Ludots.Core.Systems
                 var payloads = hasPayloads
                     ? chunk.GetSpan<PresentationOwnerHasPresenterPayload>()
                     : default;
+                bool hasSpatialCellRefs = requireActiveSpatialMembership && chunk.Has<SpatialCellRef>();
+                var spatialCellRefs = hasSpatialCellRefs
+                    ? chunk.GetSpan<SpatialCellRef>()
+                    : default;
                 foreach (var index in chunk)
                 {
                     Entity entity = Unsafe.Add(ref entityFirst, index);
+                    if (requireActiveSpatialMembership &&
+                        (!hasSpatialCellRefs || spatialCellRefs[index].State != SpatialMembershipState.Active))
+                    {
+                        ForceCull(entity, ref culls[index]);
+                        continue;
+                    }
+
+                    if (trackBounds)
+                    {
+                        var positionCm = positions[index].Value;
+                        dynamicBounds.Observe(positionCm.X.ToFloat(), positionCm.Y.ToFloat());
+                    }
+
                     ProcessEntity(
                         entity,
                         ref culls[index],
@@ -1415,10 +1567,53 @@ namespace Ludots.Core.Systems
             float lowSq2,
             ref int visibleCount,
             in QueryDescription query,
-            bool useSpatialGate)
+            bool useSpatialGate,
+            bool requireActiveSpatialMembership,
+            bool trackBounds,
+            ref DynamicEntityBoundsTracker dynamicBounds)
         {
+            const int InitialChunkCapacity = 128;
+            int chunkCount = 0;
             foreach (ref var chunk in World.Query(in query))
             {
+                if (chunkCount >= _dynamicDefaultChunks.Length)
+                {
+                    Array.Resize(ref _dynamicDefaultChunks, Math.Max(InitialChunkCapacity, _dynamicDefaultChunks.Length * 2));
+                }
+                _dynamicDefaultChunks[chunkCount++] = chunk;
+            }
+
+            if (chunkCount == 0)
+            {
+                return;
+            }
+
+            bool hasLoadedChunkGate = _loadedChunks != null && _loadedChunks.ActiveChunkKeys.Count > 0;
+            if (chunkCount >= 8 &&
+                !_unionPass &&
+                !hasLoadedChunkGate &&
+                World.SharedJobScheduler is { IsMainThread: true } scheduler)
+            {
+                ProcessVisualDefaultParallel(
+                    scheduler,
+                    chunkCount,
+                    in queryBounds,
+                    tx,
+                    ty,
+                    highSq,
+                    medSq,
+                    lowSq2,
+                    useSpatialGate,
+                    requireActiveSpatialMembership,
+                    trackBounds,
+                    ref visibleCount,
+                    ref dynamicBounds);
+                return;
+            }
+
+            for (int ci = 0; ci < chunkCount; ci++)
+            {
+                ref var chunk = ref _dynamicDefaultChunks[ci];
                 ref Entity entityFirst = ref chunk.Entity(0);
                 var positions = chunk.GetSpan<WorldPositionCm>();
                 var culls = chunk.GetSpan<CullState>();
@@ -1427,9 +1622,26 @@ namespace Ludots.Core.Systems
                 var payloads = hasPayloads
                     ? chunk.GetSpan<PresentationOwnerHasPresenterPayload>()
                     : default;
+                bool hasSpatialCellRefs = requireActiveSpatialMembership && chunk.Has<SpatialCellRef>();
+                var spatialCellRefs = hasSpatialCellRefs
+                    ? chunk.GetSpan<SpatialCellRef>()
+                    : default;
                 foreach (var index in chunk)
                 {
                     Entity entity = Unsafe.Add(ref entityFirst, index);
+                    if (requireActiveSpatialMembership &&
+                        (!hasSpatialCellRefs || spatialCellRefs[index].State != SpatialMembershipState.Active))
+                    {
+                        ForceCull(entity, ref culls[index]);
+                        continue;
+                    }
+
+                    if (trackBounds)
+                    {
+                        var positionCm = positions[index].Value;
+                        dynamicBounds.Observe(positionCm.X.ToFloat(), positionCm.Y.ToFloat());
+                    }
+
                     ProcessEntityWithDefaultVisual(
                         entity,
                         ref culls[index],
@@ -1451,6 +1663,326 @@ namespace Ludots.Core.Systems
             }
         }
 
+        private void ProcessVisualDefaultParallel(
+            JobScheduler scheduler,
+            int chunkCount,
+            in WorldAabbCm queryBounds,
+            float tx,
+            float ty,
+            float highSq,
+            float medSq,
+            float lowSq2,
+            bool useSpatialGate,
+            bool requireActiveSpatialMembership,
+            bool trackBounds,
+            ref int visibleCount,
+            ref DynamicEntityBoundsTracker dynamicBounds)
+        {
+            int workers = Math.Min(Math.Clamp(Environment.ProcessorCount / 2, 2, 8), chunkCount);
+            if (_defaultCullJobs.Length < workers)
+            {
+                var jobs = new DefaultVisualCullJob[workers];
+                for (int i = 0; i < _defaultCullJobs.Length; i++) jobs[i] = _defaultCullJobs[i];
+                for (int i = _defaultCullJobs.Length; i < workers; i++) jobs[i] = new DefaultVisualCullJob();
+                _defaultCullJobs = jobs;
+                _defaultCullHandles = new JobHandle[workers];
+            }
+
+            JaggedArray<EntityData> entityData = World.GetEntityDataArray();
+            int entityDataCapacity = entityData.Capacity;
+            bool hasPresenters = _presenters != null;
+            int baseLen = chunkCount / workers;
+            int rem = chunkCount % workers;
+            int start = 0;
+            for (int w = 0; w < workers; w++)
+            {
+                int len = baseLen + (w < rem ? 1 : 0);
+                var job = _defaultCullJobs[w];
+                job.Chunks = _dynamicDefaultChunks;
+                job.StartChunk = start;
+                job.EndChunk = start + len;
+                job.QueryBounds = queryBounds;
+                job.Tx = tx;
+                job.Ty = ty;
+                job.HighSq = highSq;
+                job.MedSq = medSq;
+                job.LowSq2 = lowSq2;
+                job.UseSpatialGate = useSpatialGate;
+                job.RequireActiveSpatialMembership = requireActiveSpatialMembership;
+                job.TrackBounds = trackBounds;
+                job.DynamicHysteresisActive = _dynamicHysteresisActive;
+                job.HysteresisOwnerToken = _hysteresisOwnerToken;
+                job.SpatialCandidates = useSpatialGate ? _spatialCandidates : null;
+                job.CheckPresenterEmitWork = hasPresenters;
+                job.EntityData = entityData;
+                job.EntityDataCapacity = entityDataCapacity;
+                job.VisibleCount = 0;
+                job.Bounds = default;
+                job.DeferredCount = 0;
+                _defaultCullHandles[w] = scheduler.Schedule(job);
+                start += len;
+            }
+
+            scheduler.Flush();
+            for (int w = 0; w < workers; w++)
+            {
+                _defaultCullHandles[w].Complete();
+                var job = _defaultCullJobs[w];
+                visibleCount += job.VisibleCount;
+                if (trackBounds && job.Bounds.Count > 0)
+                {
+                    dynamicBounds.Merge(in job.Bounds);
+                }
+            }
+
+            for (int w = 0; w < workers; w++)
+            {
+                var job = _defaultCullJobs[w];
+                int deferredCount = job.DeferredCount;
+                for (int i = 0; i < deferredCount; i++)
+                {
+                    ref readonly DeferredCullSync item = ref job.Deferred[i];
+                    if (item.EmitWorkCheckOnly)
+                    {
+                        EnsureVisiblePayloadEmitWork(in item.Payload);
+                    }
+                    else if (item.HasPayload)
+                    {
+                        TrackOrSyncCullChange(item.Owner, in item.Cull, in item.Payload);
+                    }
+                    else
+                    {
+                        TrackOrSyncCullChange(item.Owner, in item.Cull);
+                    }
+                }
+            }
+        }
+
+        private struct DeferredCullSync
+        {
+            public Entity Owner;
+            public CullState Cull;
+            public PresentationOwnerHasPresenterPayload Payload;
+            public bool HasPayload;
+            public bool EmitWorkCheckOnly;
+        }
+
+        private sealed class DefaultVisualCullJob : IJob
+        {
+            public Chunk[] Chunks = Array.Empty<Chunk>();
+            public int StartChunk;
+            public int EndChunk;
+            public WorldAabbCm QueryBounds;
+            public float Tx;
+            public float Ty;
+            public float HighSq;
+            public float MedSq;
+            public float LowSq2;
+            public bool UseSpatialGate;
+            public bool RequireActiveSpatialMembership;
+            public bool TrackBounds;
+            public bool DynamicHysteresisActive;
+            public int HysteresisOwnerToken;
+            public HashSet<Entity>? SpatialCandidates;
+            public bool CheckPresenterEmitWork;
+            public JaggedArray<EntityData> EntityData = null!;
+            public int EntityDataCapacity;
+            public int VisibleCount;
+            public DynamicEntityBoundsTracker Bounds;
+            public DeferredCullSync[] Deferred = new DeferredCullSync[128];
+            public int DeferredCount;
+
+            public void Execute()
+            {
+                int visible = 0;
+                int deferred = 0;
+                DynamicEntityBoundsTracker bounds = default;
+                WorldAabbCm queryBounds = QueryBounds;
+                float tx = Tx;
+                float ty = Ty;
+                float highSq = HighSq;
+                float medSq = MedSq;
+                float lowSq2 = LowSq2;
+                bool useSpatialGate = UseSpatialGate;
+                bool requireActiveSpatial = RequireActiveSpatialMembership;
+                bool trackBounds = TrackBounds;
+                bool hysteresisActive = DynamicHysteresisActive;
+                int hysteresisToken = HysteresisOwnerToken;
+                HashSet<Entity>? spatialCandidates = SpatialCandidates;
+                bool checkEmitWork = CheckPresenterEmitWork;
+                JaggedArray<EntityData> entityData = EntityData;
+                int entityDataCapacity = EntityDataCapacity;
+                Archetype? cachedPresenterArchetype = null;
+                bool cachedPresenterHasEmitWork = false;
+
+                for (int ci = StartChunk; ci < EndChunk; ci++)
+                {
+                    ref Chunk chunk = ref Chunks[ci];
+                    int count = chunk.Count;
+                    ref Entity entityFirst = ref chunk.Entity(0);
+                    Span<WorldPositionCm> positions = chunk.GetSpan<WorldPositionCm>();
+                    Span<CullState> culls = chunk.GetSpan<CullState>();
+                    Span<VisualTransform> visuals = chunk.GetSpan<VisualTransform>();
+                    bool hasPayloads = chunk.Has<PresentationOwnerHasPresenterPayload>();
+                    Span<PresentationOwnerHasPresenterPayload> payloads = hasPayloads
+                        ? chunk.GetSpan<PresentationOwnerHasPresenterPayload>()
+                        : default;
+                    bool hasSpatialCellRefs = requireActiveSpatial && chunk.Has<SpatialCellRef>();
+                    Span<SpatialCellRef> spatialCellRefs = hasSpatialCellRefs
+                        ? chunk.GetSpan<SpatialCellRef>()
+                        : default;
+
+                    for (int index = count - 1; index >= 0; index--)
+                    {
+                        Entity entity = Unsafe.Add(ref entityFirst, index);
+                        ref CullState cull = ref culls[index];
+                        if (requireActiveSpatial &&
+                            (!hasSpatialCellRefs || spatialCellRefs[index].State != SpatialMembershipState.Active))
+                        {
+                            bool wasVisible = cull.IsVisible;
+                            cull.IsVisible = false;
+                            cull.ScreenCoverage01 = 0f;
+                            cull.HysteresisOwnerToken = 0;
+                            if (wasVisible)
+                            {
+                                AddDeferred(entity, in cull, hasPayload: false, default, emitWorkCheckOnly: false, ref deferred);
+                            }
+                            continue;
+                        }
+
+                        var wp = positions[index].Value;
+                        float px = wp.X.ToFloat();
+                        float py = wp.Y.ToFloat();
+                        if (trackBounds)
+                        {
+                            bounds.Observe(px, py);
+                        }
+
+                        if (hysteresisActive && cull.HysteresisOwnerToken == hysteresisToken)
+                        {
+                            float hdx = px - cull.HysteresisAnchorXCm;
+                            float hdy = py - cull.HysteresisAnchorYCm;
+                            if ((hdx * hdx) + (hdy * hdy) < DynamicHysteresisDisplacementSqCm)
+                            {
+                                if (cull.IsVisible)
+                                {
+                                    visible++;
+                                }
+                                continue;
+                            }
+                        }
+
+                        cull.HysteresisOwnerToken = hysteresisToken;
+                        cull.HysteresisAnchorXCm = px;
+                        cull.HysteresisAnchorYCm = py;
+
+                        if (useSpatialGate &&
+                            (spatialCandidates == null || !spatialCandidates.Contains(entity)) &&
+                            (!hysteresisActive || !IsInsideQueryBounds(px, py, in queryBounds)))
+                        {
+                            bool wasVisible = cull.IsVisible;
+                            cull.IsVisible = false;
+                            cull.ScreenCoverage01 = 0f;
+                            cull.HysteresisOwnerToken = 0;
+                            if (wasVisible)
+                            {
+                                AddDeferred(entity, in cull, hasPayload: false, default, emitWorkCheckOnly: false, ref deferred);
+                            }
+                            continue;
+                        }
+
+                        if (!IntersectsViewportDefaultBounds(in visuals[index], in queryBounds))
+                        {
+                            bool wasVisible = cull.IsVisible;
+                            cull.IsVisible = false;
+                            cull.ScreenCoverage01 = 0f;
+                            cull.HysteresisOwnerToken = 0;
+                            if (wasVisible)
+                            {
+                                AddDeferred(entity, in cull, hasPayload: false, default, emitWorkCheckOnly: false, ref deferred);
+                            }
+                            continue;
+                        }
+
+                        float dx = px - tx;
+                        float dy = py - ty;
+                        float distSq = (dx * dx) + (dy * dy);
+                        LODLevel resolvedLod = ResolveLod(distSq, coverage01: 0f, highSq, medSq, lowSq2);
+                        cull.DistanceToCameraSq = distSq;
+                        cull.ScreenCoverage01 = 0f;
+                        bool changed = !cull.IsVisible || cull.LOD != resolvedLod;
+                        cull.LOD = resolvedLod;
+                        cull.IsVisible = true;
+                        visible++;
+
+                        if (changed)
+                        {
+                            AddDeferred(
+                                entity,
+                                in cull,
+                                hasPayloads,
+                                hasPayloads ? payloads[index] : default,
+                                emitWorkCheckOnly: false,
+                                ref deferred);
+                        }
+                        else if (checkEmitWork && hasPayloads)
+                        {
+                            ref readonly PresentationOwnerHasPresenterPayload payload = ref payloads[index];
+                            if (payload.RootCount == 1 && payload.SingleRootPresenter != Entity.Null)
+                            {
+                                Entity presenter = payload.SingleRootPresenter;
+                                if ((uint)presenter.Id < (uint)entityDataCapacity)
+                                {
+                                    ref readonly EntityData pData = ref entityData[presenter.Id];
+                                    Archetype? pArch = pData.Archetype;
+                                    if (pArch != null && pData.Version == presenter.Version)
+                                    {
+                                        if (!ReferenceEquals(pArch, cachedPresenterArchetype))
+                                        {
+                                            cachedPresenterArchetype = pArch;
+                                            cachedPresenterHasEmitWork = pArch.Has<PerfHasEmitWork>();
+                                        }
+
+                                        if (!cachedPresenterHasEmitWork)
+                                        {
+                                            AddDeferred(entity, in cull, hasPayload: true, in payload, emitWorkCheckOnly: true, ref deferred);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VisibleCount = visible;
+                Bounds = bounds;
+                DeferredCount = deferred;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void AddDeferred(
+                Entity owner,
+                in CullState cull,
+                bool hasPayload,
+                in PresentationOwnerHasPresenterPayload payload,
+                bool emitWorkCheckOnly,
+                ref int deferred)
+            {
+                if (deferred >= Deferred.Length)
+                {
+                    Array.Resize(ref Deferred, Deferred.Length * 2);
+                }
+                Deferred[deferred++] = new DeferredCullSync
+                {
+                    Owner = owner,
+                    Cull = cull,
+                    Payload = payload,
+                    HasPayload = hasPayload,
+                    EmitWorkCheckOnly = emitWorkCheckOnly,
+                };
+            }
+        }
+
         private void ProcessNoVisual(
             in WorldAabbCm queryBounds,
             Vector2 target,
@@ -1462,7 +1994,10 @@ namespace Ludots.Core.Systems
             float lowSq2,
             ref int visibleCount,
             in QueryDescription query,
-            bool useSpatialGate)
+            bool useSpatialGate,
+            bool requireActiveSpatialMembership,
+            bool trackBounds,
+            ref DynamicEntityBoundsTracker dynamicBounds)
         {
             foreach (ref var chunk in World.Query(in query))
             {
@@ -1473,9 +2008,26 @@ namespace Ludots.Core.Systems
                 var payloads = hasPayloads
                     ? chunk.GetSpan<PresentationOwnerHasPresenterPayload>()
                     : default;
+                bool hasSpatialCellRefs = requireActiveSpatialMembership && chunk.Has<SpatialCellRef>();
+                var spatialCellRefs = hasSpatialCellRefs
+                    ? chunk.GetSpan<SpatialCellRef>()
+                    : default;
                 foreach (var index in chunk)
                 {
                     Entity entity = Unsafe.Add(ref entityFirst, index);
+                    if (requireActiveSpatialMembership &&
+                        (!hasSpatialCellRefs || spatialCellRefs[index].State != SpatialMembershipState.Active))
+                    {
+                        ForceCull(entity, ref culls[index]);
+                        continue;
+                    }
+
+                    if (trackBounds)
+                    {
+                        var positionCm = positions[index].Value;
+                        dynamicBounds.Observe(positionCm.X.ToFloat(), positionCm.Y.ToFloat());
+                    }
+
                     PresentationLocalBounds bounds = World.TryGet(entity, out PresentationLocalBounds resolvedBounds)
                         ? resolvedBounds
                         : _defaultBounds;
@@ -2042,6 +2594,7 @@ namespace Ludots.Core.Systems
             bool changed = cull.IsVisible;
             cull.IsVisible = false;
             cull.ScreenCoverage01 = 0f;
+            cull.HysteresisOwnerToken = 0;
             if (changed)
             {
                 TrackOrSyncCullChange(owner, in cull);
@@ -2240,6 +2793,55 @@ namespace Ludots.Core.Systems
             public void Update(ref PresentationFrameState state)
             {
                 Alpha = state.Enabled ? state.InterpolationAlpha : 1f;
+            }
+        }
+
+        private struct DynamicEntityBoundsTracker
+        {
+            public int Count;
+            public float MinX;
+            public float MaxX;
+            public float MinY;
+            public float MaxY;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void Observe(float px, float py)
+            {
+                if (Count == 0)
+                {
+                    MinX = MaxX = px;
+                    MinY = MaxY = py;
+                }
+                else
+                {
+                    if (px < MinX) MinX = px;
+                    if (px > MaxX) MaxX = px;
+                    if (py < MinY) MinY = py;
+                    if (py > MaxY) MaxY = py;
+                }
+
+                Count++;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void Merge(in DynamicEntityBoundsTracker other)
+            {
+                if (other.Count == 0)
+                {
+                    return;
+                }
+
+                if (Count == 0)
+                {
+                    this = other;
+                    return;
+                }
+
+                if (other.MinX < MinX) MinX = other.MinX;
+                if (other.MaxX > MaxX) MaxX = other.MaxX;
+                if (other.MinY < MinY) MinY = other.MinY;
+                if (other.MaxY > MaxY) MaxY = other.MaxY;
+                Count += other.Count;
             }
         }
     }

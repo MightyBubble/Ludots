@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Numerics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -100,7 +101,7 @@ public sealed class CrowdSharedHudContractTests
         engine.SetService(CoreServiceKeys.ClientLocalSeatRegistry, seats);
         engine.SetService(CoreServiceKeys.InputHandler, Handler(Array.Empty<string>()));
 
-        var feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => session);
+        var feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => session);
         feed.UsePlayerView(player);
         feed.UseActions(new CrowdHudActions(
             CrowdHudAllocTests.DeployPresentation().Deploy!.Actions,

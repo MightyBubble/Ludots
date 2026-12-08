@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Arch.Core;
 using Ludots.Core.Mathematics;
 
@@ -9,11 +10,29 @@ namespace Ludots.Core.Spatial
 {
     public sealed class ChunkedGridSpatialPartitionWorld : ISpatialPartitionWorld
     {
+        private const int EmptyIndex = -1;
+        private const int StackSortLimit = 256;
+        private const int InitialNodeCapacity = 256;
+        private const int InitialChunkPoolCapacity = 16;
+        private const int InitialChunkItemCapacity = 16;
+
         private readonly int _chunkShift;
         private readonly int _chunkSize;
         private readonly int _chunkMask;
         private readonly Dictionary<long, Chunk> _chunks;
-        private readonly RecyclePool _pool = new();
+        private Chunk?[] _chunkTable;
+        private int _chunkTableCount;
+        private int[] _freeChunkSlots = new int[InitialChunkPoolCapacity];
+        private int _freeChunkSlotCount;
+        private Chunk?[] _pooledChunks = new Chunk[InitialChunkPoolCapacity];
+        private int _pooledChunkCount;
+
+        private NodeEntry[] _nodes = new NodeEntry[InitialNodeCapacity];
+        private int _nodeCount;
+        private int _freeNodeHead = EmptyIndex;
+        private int[] _entityToNode = Array.Empty<int>();
+        private Dictionary<Entity, List<int>>? _extraNodes;
+        private uint _nextSeq;
 
         public ChunkedGridSpatialPartitionWorld(int chunkSizeCells = 64, int initialChunkCapacity = 1024)
         {
@@ -25,11 +44,35 @@ namespace Ludots.Core.Spatial
             _chunkMask = chunkSizeCells - 1;
             _chunkShift = BitOperations.TrailingZeroCount((uint)chunkSizeCells);
             _chunks = new Dictionary<long, Chunk>(initialChunkCapacity);
+            _chunkTable = new Chunk?[Math.Max(InitialChunkPoolCapacity, initialChunkCapacity)];
         }
 
         public void Clear()
         {
-            foreach (var c in _chunks.Values) c.Clear();
+            foreach (var chunk in _chunks.Values)
+            {
+                chunk.Count = 0;
+                ReleaseChunkToPool(chunk);
+            }
+
+            _chunks.Clear();
+            for (int i = 0; i < _nodeCount; i++)
+            {
+                if (_nodes[i].ChunkSlot >= 0)
+                {
+                    int eid = _nodes[i].Entity.Id;
+                    if ((uint)eid < (uint)_entityToNode.Length && _entityToNode[eid] == i)
+                    {
+                        _entityToNode[eid] = EmptyIndex;
+                    }
+
+                    _nodes[i].ChunkSlot = EmptyIndex;
+                }
+            }
+
+            _nodeCount = 0;
+            _freeNodeHead = EmptyIndex;
+            _extraNodes?.Clear();
         }
 
         public void Add(Entity entity, int cellX, int cellY)
@@ -37,24 +80,157 @@ namespace Ludots.Core.Spatial
             long key = GetChunkKey(cellX >> _chunkShift, cellY >> _chunkShift);
             if (!_chunks.TryGetValue(key, out var chunk))
             {
-                chunk = _pool.TakeChunk(_chunkSize);
+                chunk = AcquireChunk(key);
                 _chunks[key] = chunk;
             }
 
-            int lx = cellX & _chunkMask;
-            int ly = cellY & _chunkMask;
-            chunk.Add(entity, lx, ly);
+            int localIdx = ((cellY & _chunkMask) << _chunkShift) | (cellX & _chunkMask);
+            int eid = entity.Id;
+            if (eid >= 0)
+            {
+                EnsureEntityIndexCapacity(eid);
+                int existing = _entityToNode[eid];
+                if (existing >= 0)
+                {
+                    ref NodeEntry existingNode = ref _nodes[existing];
+                    if (existingNode.Entity == entity &&
+                        existingNode.ChunkSlot == chunk.TableSlot &&
+                        chunk.Items[existingNode.ItemSlot].LocalIdx == localIdx)
+                    {
+                        return;
+                    }
+
+                    if (chunk.Contains(entity, localIdx))
+                    {
+                        return;
+                    }
+                }
+                else if (_extraNodes != null && _extraNodes.Count > 0 && chunk.Contains(entity, localIdx))
+                {
+                    return;
+                }
+            }
+            else if (chunk.Contains(entity, localIdx))
+            {
+                return;
+            }
+
+            int nodeId = AllocateNode();
+            int itemSlot = chunk.Append(entity, nodeId, localIdx, unchecked(++_nextSeq));
+            ref NodeEntry node = ref _nodes[nodeId];
+            node.Entity = entity;
+            node.ChunkSlot = chunk.TableSlot;
+            node.ItemSlot = itemSlot;
+            if (eid >= 0 && _entityToNode[eid] < 0)
+            {
+                _entityToNode[eid] = nodeId;
+            }
+            else
+            {
+                _extraNodes ??= new Dictionary<Entity, List<int>>();
+                if (!_extraNodes.TryGetValue(entity, out List<int>? extras))
+                {
+                    extras = new List<int>(2);
+                    _extraNodes[entity] = extras;
+                }
+                extras.Add(nodeId);
+            }
         }
 
         public void Remove(Entity entity, int cellX, int cellY)
         {
             long key = GetChunkKey(cellX >> _chunkShift, cellY >> _chunkShift);
             if (!_chunks.TryGetValue(key, out var chunk)) return;
-            int lx = cellX & _chunkMask;
-            int ly = cellY & _chunkMask;
-            if (!chunk.Remove(entity, lx, ly)) return;
-            _chunks.Remove(key);
-            _pool.ReturnChunk(chunk);
+            int localIdx = ((cellY & _chunkMask) << _chunkShift) | (cellX & _chunkMask);
+            int nodeId = FindNodeInChunk(entity, chunk, localIdx);
+            if (nodeId < 0) return;
+
+            bool emptied = chunk.SwapRemove(_nodes[nodeId].ItemSlot, _nodes);
+            FreeNode(nodeId, entity);
+            if (emptied)
+            {
+                _chunks.Remove(key);
+                ReleaseChunkToPool(chunk);
+            }
+        }
+
+        public void Move(Entity entity, int oldCellX, int oldCellY, int newCellX, int newCellY)
+        {
+            if (oldCellX == newCellX && oldCellY == newCellY)
+            {
+                return;
+            }
+
+            int eid = entity.Id;
+            if ((uint)eid < (uint)_entityToNode.Length)
+            {
+                int nodeId = _entityToNode[eid];
+                if (nodeId >= 0)
+                {
+                    ref NodeEntry node = ref _nodes[nodeId];
+                    int chunkSlot = node.ChunkSlot;
+                    if (chunkSlot >= 0 && node.Entity == entity)
+                    {
+                        int oldChunkX = oldCellX >> _chunkShift;
+                        int oldChunkY = oldCellY >> _chunkShift;
+                        long oldKey = GetChunkKey(oldChunkX, oldChunkY);
+                        Chunk oldChunk = _chunkTable[chunkSlot]!;
+                        int oldLocalIdx = ((oldCellY & _chunkMask) << _chunkShift) | (oldCellX & _chunkMask);
+                        int itemSlot = node.ItemSlot;
+                        if (oldChunk.Key == oldKey &&
+                            (uint)itemSlot < (uint)oldChunk.Count &&
+                            oldChunk.Items[itemSlot].LocalIdx == oldLocalIdx)
+                        {
+                            int newChunkX = newCellX >> _chunkShift;
+                            int newChunkY = newCellY >> _chunkShift;
+                            int newLocalIdx = ((newCellY & _chunkMask) << _chunkShift) | (newCellX & _chunkMask);
+                            bool hasMultiCellEntries = _extraNodes != null && _extraNodes.Count > 0;
+                            if (oldChunkX == newChunkX && oldChunkY == newChunkY)
+                            {
+                                if (hasMultiCellEntries && oldChunk.Contains(entity, newLocalIdx))
+                                {
+                                    Remove(entity, oldCellX, oldCellY);
+                                    return;
+                                }
+
+                                ref ChunkItem item = ref oldChunk.Items[itemSlot];
+                                item.LocalIdx = newLocalIdx;
+                                item.Seq = unchecked(++_nextSeq);
+                                return;
+                            }
+
+                            long newKey = GetChunkKey(newChunkX, newChunkY);
+                            if (hasMultiCellEntries &&
+                                _chunks.TryGetValue(newKey, out Chunk? existingDest) &&
+                                existingDest.Contains(entity, newLocalIdx))
+                            {
+                                Remove(entity, oldCellX, oldCellY);
+                                return;
+                            }
+
+                            bool oldEmptied = oldChunk.SwapRemove(itemSlot, _nodes);
+                            if (oldEmptied)
+                            {
+                                _chunks.Remove(oldKey);
+                                ReleaseChunkToPool(oldChunk);
+                            }
+
+                            if (!_chunks.TryGetValue(newKey, out Chunk? newChunk))
+                            {
+                                newChunk = AcquireChunk(newKey);
+                                _chunks[newKey] = newChunk;
+                            }
+
+                            node.ChunkSlot = newChunk.TableSlot;
+                            node.ItemSlot = newChunk.Append(entity, nodeId, newLocalIdx, unchecked(++_nextSeq));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            Remove(entity, oldCellX, oldCellY);
+            Add(entity, newCellX, newCellY);
         }
 
         public int Query(in IntRect cellRect, Span<Entity> buffer, out int dropped)
@@ -72,8 +248,6 @@ namespace Ludots.Core.Spatial
             int maxChunkX = MathUtil.FloorDiv(maxCellX, _chunkSize);
             int maxChunkY = MathUtil.FloorDiv(maxCellY, _chunkSize);
 
-            // A broad rect over a sparse world covers vastly more chunk addresses than
-            // the dictionary stores; enumerating stored chunks beats scanning empties.
             long coveredChunks = (long)(maxChunkX - minChunkX + 1) * (maxChunkY - minChunkY + 1);
             if (coveredChunks > _chunks.Count)
             {
@@ -86,8 +260,6 @@ namespace Ludots.Core.Spatial
                         int cx = (int)(key >> 32);
                         int cy = (int)(key & 0xFFFFFFFFL);
                         if (cx < minChunkX || cx > maxChunkX || cy < minChunkY || cy > maxChunkY) continue;
-                        // Store (cy, cx) with cx's sign bit flipped so a plain sort of
-                        // the low half yields the dense path's signed row-major order.
                         rented[stored++] = ((long)cy << 32) | (uint)(cx ^ int.MinValue);
                     }
                     Array.Sort(rented, 0, stored);
@@ -121,6 +293,12 @@ namespace Ludots.Core.Spatial
             int minCellX, int minCellY, int maxCellX, int maxCellY,
             Span<Entity> buffer, ref int count, ref int dropped)
         {
+            int itemCount = chunk.Count;
+            if (itemCount <= 0)
+            {
+                return;
+            }
+
             int chunkMinCellX = cx * _chunkSize;
             int chunkMinCellY = cy * _chunkSize;
 
@@ -129,234 +307,301 @@ namespace Ludots.Core.Spatial
             int endX = Math.Min(maxCellX - chunkMinCellX, _chunkSize - 1);
             int endY = Math.Min(maxCellY - chunkMinCellY, _chunkSize - 1);
 
-            long coveredCells = (long)(endX - startX + 1) * (endY - startY + 1);
-            if ((long)chunk.OccupiedCount * SparseScanFactor < coveredCells)
-            {
-                QueryOccupiedCells(chunk, startX, startY, endX, endY, buffer, ref count, ref dropped);
-                return;
-            }
-
-            for (int y = startY; y <= endY; y++)
-            {
-                for (int x = startX; x <= endX; x++)
-                {
-                    var list = chunk.GetCellList(x, y);
-                    if (list == null) continue;
-                    for (int i = 0; i < list.Count; i++)
-                    {
-                        if (count < buffer.Length) buffer[count++] = list[i];
-                        else dropped++;
-                    }
-                }
-            }
-        }
-
-        // Visiting occupied cells costs a bounds test plus a sort; scanning the
-        // covered rect costs one slot read per cell. Below this ratio scanning wins.
-        private const int SparseScanFactor = 8;
-        private const int StackCellLimit = 256;
-
-        private void QueryOccupiedCells(Chunk chunk, int startX, int startY, int endX, int endY,
-            Span<Entity> buffer, ref int count, ref int dropped)
-        {
-            int occupied = chunk.OccupiedCount;
-            int[]? rented = null;
-            Span<int> hits = occupied <= StackCellLimit
-                ? stackalloc int[StackCellLimit]
-                : (rented = ArrayPool<int>.Shared.Rent(occupied));
+            ulong[]? rentedKeys = null;
+            Entity[]? rentedEntities = null;
+            Span<ulong> keys = itemCount <= StackSortLimit
+                ? stackalloc ulong[StackSortLimit]
+                : (rentedKeys = ArrayPool<ulong>.Shared.Rent(itemCount));
+            Span<Entity> entities = itemCount <= StackSortLimit
+                ? stackalloc Entity[StackSortLimit]
+                : (rentedEntities = ArrayPool<Entity>.Shared.Rent(itemCount));
             try
             {
                 int hitCount = 0;
-                ReadOnlySpan<int> cells = chunk.OccupiedCells;
-                for (int i = 0; i < cells.Length; i++)
+                ChunkItem[] items = chunk.Items;
+                int mask = _chunkMask;
+                int shift = _chunkShift;
+                for (int i = 0; i < itemCount; i++)
                 {
-                    int idx = cells[i];
-                    int x = idx & _chunkMask;
-                    int y = idx >> _chunkShift;
-                    if (x < startX || x > endX || y < startY || y > endY) continue;
-                    hits[hitCount++] = idx;
+                    ref readonly ChunkItem item = ref items[i];
+                    int localIdx = item.LocalIdx;
+                    int x = localIdx & mask;
+                    int y = localIdx >> shift;
+                    if (x < startX || x > endX || y < startY || y > endY)
+                    {
+                        continue;
+                    }
+
+                    keys[hitCount] = ((ulong)(uint)localIdx << 32) | item.Seq;
+                    entities[hitCount] = item.Entity;
+                    hitCount++;
                 }
 
-                // Row-major cell order keeps results identical to the full rect scan.
-                Span<int> ordered = hits.Slice(0, hitCount);
-                ordered.Sort();
-                for (int i = 0; i < ordered.Length; i++)
+                if (hitCount == 0)
                 {
-                    CellList list = chunk.CellAt(ordered[i]);
-                    for (int j = 0; j < list.Count; j++)
-                    {
-                        if (count < buffer.Length) buffer[count++] = list[j];
-                        else dropped++;
-                    }
+                    return;
+                }
+
+                if (hitCount > 1)
+                {
+                    keys.Slice(0, hitCount).Sort(entities.Slice(0, hitCount));
+                }
+
+                int room = buffer.Length - count;
+                int take = hitCount <= room ? hitCount : room;
+                if (take > 0)
+                {
+                    entities.Slice(0, take).CopyTo(buffer.Slice(count, take));
+                    count += take;
+                }
+
+                if (hitCount > take)
+                {
+                    dropped += hitCount - take;
                 }
             }
             finally
             {
-                if (rented != null) ArrayPool<int>.Shared.Return(rented);
+                if (rentedKeys != null) ArrayPool<ulong>.Shared.Return(rentedKeys);
+                if (rentedEntities != null) ArrayPool<Entity>.Shared.Return(rentedEntities);
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static long GetChunkKey(int chunkX, int chunkY) => ((long)chunkX << 32) | (uint)chunkY;
 
-        // Queries only read cells that still hold entities, so an emptied cell and a
-        // chunk with no occupied cell go back to the pool; otherwise a marching crowd
-        // grows the heap with every cell it has passed through.
-        private sealed class RecyclePool
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int FindNodeInChunk(Entity entity, Chunk chunk, int localIdx)
         {
-            private CellList?[] _cells = new CellList[64];
-            private int _cellCount;
-            private Chunk?[] _chunks = new Chunk[8];
-            private int _chunkCount;
-
-            public CellList TakeCell()
+            int eid = entity.Id;
+            if ((uint)eid < (uint)_entityToNode.Length)
             {
-                if (_cellCount == 0) return new CellList();
-                CellList list = _cells[--_cellCount]!;
-                _cells[_cellCount] = null;
-                return list;
+                int candidate = _entityToNode[eid];
+                if (candidate >= 0)
+                {
+                    ref readonly NodeEntry node = ref _nodes[candidate];
+                    if (node.Entity == entity &&
+                        node.ChunkSlot == chunk.TableSlot &&
+                        (uint)node.ItemSlot < (uint)chunk.Count &&
+                        chunk.Items[node.ItemSlot].LocalIdx == localIdx)
+                    {
+                        return candidate;
+                    }
+                }
             }
 
-            public void ReturnCell(CellList list)
+            ChunkItem[] items = chunk.Items;
+            int count = chunk.Count;
+            for (int i = 0; i < count; i++)
             {
-                if (_cellCount == _cells.Length) Array.Resize(ref _cells, _cellCount * 2);
-                _cells[_cellCount++] = list;
+                if (items[i].LocalIdx == localIdx && items[i].Entity == entity)
+                {
+                    return items[i].NodeId;
+                }
             }
 
-            public Chunk TakeChunk(int size)
+            return EmptyIndex;
+        }
+
+        private void EnsureEntityIndexCapacity(int entityId)
+        {
+            if (entityId < _entityToNode.Length)
             {
-                if (_chunkCount == 0) return new Chunk(size, this);
-                Chunk chunk = _chunks[--_chunkCount]!;
-                _chunks[_chunkCount] = null;
-                return chunk;
+                return;
             }
 
-            public void ReturnChunk(Chunk chunk)
+            int oldLen = _entityToNode.Length;
+            int nextLen = Math.Max(InitialNodeCapacity, oldLen * 2);
+            while (nextLen <= entityId) nextLen *= 2;
+            Array.Resize(ref _entityToNode, nextLen);
+            Array.Fill(_entityToNode, EmptyIndex, oldLen, nextLen - oldLen);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int AllocateNode()
+        {
+            if (_freeNodeHead >= 0)
             {
-                if (_chunkCount == _chunks.Length) Array.Resize(ref _chunks, _chunkCount * 2);
-                _chunks[_chunkCount++] = chunk;
+                int id = _freeNodeHead;
+                _freeNodeHead = _nodes[id].ItemSlot;
+                return id;
             }
+
+            if (_nodeCount >= _nodes.Length)
+            {
+                Array.Resize(ref _nodes, _nodes.Length * 2);
+            }
+
+            return _nodeCount++;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void FreeNode(int nodeId, Entity entity)
+        {
+            int eid = entity.Id;
+            if ((uint)eid < (uint)_entityToNode.Length && _entityToNode[eid] == nodeId)
+            {
+                if (_extraNodes != null && _extraNodes.TryGetValue(entity, out List<int>? extras) && extras.Count > 0)
+                {
+                    int lastIndex = extras.Count - 1;
+                    int promotedNodeId = extras[lastIndex];
+                    extras.RemoveAt(lastIndex);
+                    if (extras.Count == 0)
+                    {
+                        _extraNodes.Remove(entity);
+                    }
+                    _entityToNode[eid] = promotedNodeId;
+                }
+                else
+                {
+                    _entityToNode[eid] = EmptyIndex;
+                }
+            }
+            else if (_extraNodes != null && _extraNodes.TryGetValue(entity, out List<int>? extras))
+            {
+                extras.Remove(nodeId);
+                if (extras.Count == 0)
+                {
+                    _extraNodes.Remove(entity);
+                }
+            }
+
+            _nodes[nodeId].ChunkSlot = EmptyIndex;
+            _nodes[nodeId].ItemSlot = _freeNodeHead;
+            _freeNodeHead = nodeId;
+        }
+
+        private Chunk AcquireChunk(long key)
+        {
+            Chunk chunk;
+            if (_pooledChunkCount > 0)
+            {
+                chunk = _pooledChunks[--_pooledChunkCount]!;
+                _pooledChunks[_pooledChunkCount] = null;
+            }
+            else
+            {
+                chunk = new Chunk(InitialChunkItemCapacity);
+            }
+
+            int slot;
+            if (_freeChunkSlotCount > 0)
+            {
+                slot = _freeChunkSlots[--_freeChunkSlotCount];
+            }
+            else
+            {
+                if (_chunkTableCount >= _chunkTable.Length)
+                {
+                    Array.Resize(ref _chunkTable, _chunkTable.Length * 2);
+                }
+                slot = _chunkTableCount++;
+            }
+
+            chunk.Key = key;
+            chunk.TableSlot = slot;
+            chunk.Count = 0;
+            _chunkTable[slot] = chunk;
+            return chunk;
+        }
+
+        private void ReleaseChunkToPool(Chunk chunk)
+        {
+            int slot = chunk.TableSlot;
+            if (slot >= 0)
+            {
+                _chunkTable[slot] = null;
+                if (_freeChunkSlotCount >= _freeChunkSlots.Length)
+                {
+                    Array.Resize(ref _freeChunkSlots, _freeChunkSlots.Length * 2);
+                }
+                _freeChunkSlots[_freeChunkSlotCount++] = slot;
+                chunk.TableSlot = EmptyIndex;
+            }
+
+            if (_pooledChunkCount >= _pooledChunks.Length)
+            {
+                Array.Resize(ref _pooledChunks, _pooledChunks.Length * 2);
+            }
+            _pooledChunks[_pooledChunkCount++] = chunk;
+        }
+
+        private struct NodeEntry
+        {
+            public Entity Entity;
+            public int ChunkSlot;
+            public int ItemSlot;
+        }
+
+        private struct ChunkItem
+        {
+            public Entity Entity;
+            public int NodeId;
+            public int LocalIdx;
+            public uint Seq;
         }
 
         private sealed class Chunk
         {
-            private readonly int _size;
-            private readonly CellList?[] _cells;
-            private readonly RecyclePool _pool;
-            private int[] _occupiedCells = new int[16];
-            private int _occupied;
+            public int TableSlot = EmptyIndex;
+            public long Key;
+            public ChunkItem[] Items;
+            public int Count;
 
-            public Chunk(int size, RecyclePool pool)
+            public Chunk(int initialCapacity)
             {
-                _size = size;
-                _cells = new CellList[size * size];
-                _pool = pool;
+                Items = new ChunkItem[initialCapacity];
             }
 
-            public int OccupiedCount => _occupied;
-
-            public ReadOnlySpan<int> OccupiedCells => new ReadOnlySpan<int>(_occupiedCells, 0, _occupied);
-
-            public CellList CellAt(int idx) => _cells[idx]!;
-
-            public void Clear()
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool Contains(Entity entity, int localIdx)
             {
-                for (int i = 0; i < _cells.Length; i++)
+                ChunkItem[] items = Items;
+                int count = Count;
+                for (int i = 0; i < count; i++)
                 {
-                    _cells[i]?.Clear();
-                }
-            }
-
-            public void Add(Entity entity, int localX, int localY)
-            {
-                int idx = (localY * _size) + localX;
-                CellList? list = _cells[idx];
-                if (list == null)
-                {
-                    list = _pool.TakeCell();
-                    _cells[idx] = list;
-                    if (_occupied == _occupiedCells.Length) Array.Resize(ref _occupiedCells, _occupied * 2);
-                    list.Slot = _occupied;
-                    _occupiedCells[_occupied++] = idx;
+                    if (items[i].LocalIdx == localIdx && items[i].Entity == entity)
+                    {
+                        return true;
+                    }
                 }
 
-                list.Add(entity);
+                return false;
             }
 
-            public bool Remove(Entity entity, int localX, int localY)
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int Append(Entity entity, int nodeId, int localIdx, uint seq)
             {
-                int idx = (localY * _size) + localX;
-                CellList? list = _cells[idx];
-                if (list == null) return false;
-                int before = list.Count;
-                list.Remove(entity);
-                if (list.Count != 0 || before == 0) return false;
-                int slot = list.Slot;
-                int lastIdx = _occupiedCells[--_occupied];
-                _occupiedCells[slot] = lastIdx;
-                _cells[lastIdx]!.Slot = slot;
-                _cells[idx] = null;
-                _pool.ReturnCell(list);
-                return _occupied == 0;
-            }
-
-            public CellList? GetCellList(int localX, int localY)
-            {
-                int idx = (localY * _size) + localX;
-                return _cells[idx];
-            }
-        }
-
-        private sealed class CellList : IReadOnlyList<Entity>
-        {
-            private readonly List<Entity> _entities = new(4);
-            private readonly Dictionary<Entity, int> _indices = new(4);
-
-            public int Slot;
-
-            public int Count => _entities.Count;
-
-            public Entity this[int index] => _entities[index];
-
-            public void Add(Entity entity)
-            {
-                if (_indices.ContainsKey(entity))
+                int slot = Count;
+                if (slot >= Items.Length)
                 {
-                    return;
+                    Array.Resize(ref Items, Items.Length * 2);
                 }
 
-                _indices[entity] = _entities.Count;
-                _entities.Add(entity);
+                Items[slot] = new ChunkItem
+                {
+                    Entity = entity,
+                    NodeId = nodeId,
+                    LocalIdx = localIdx,
+                    Seq = seq,
+                };
+                Count = slot + 1;
+                return slot;
             }
 
-            public void Remove(Entity entity)
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool SwapRemove(int slot, NodeEntry[] nodes)
             {
-                if (!_indices.TryGetValue(entity, out int index))
+                int last = --Count;
+                if (slot != last)
                 {
-                    return;
+                    ChunkItem moved = Items[last];
+                    Items[slot] = moved;
+                    nodes[moved.NodeId].ItemSlot = slot;
                 }
 
-                int lastIndex = _entities.Count - 1;
-                Entity last = _entities[lastIndex];
-                _entities[index] = last;
-                _entities.RemoveAt(lastIndex);
-                _indices.Remove(entity);
-                if (index != lastIndex)
-                {
-                    _indices[last] = index;
-                }
+                return last == 0;
             }
-
-            public void Clear()
-            {
-                _entities.Clear();
-                _indices.Clear();
-            }
-
-            public List<Entity>.Enumerator GetEnumerator() => _entities.GetEnumerator();
-
-            System.Collections.Generic.IEnumerator<Entity> System.Collections.Generic.IEnumerable<Entity>.GetEnumerator() => _entities.GetEnumerator();
-
-            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => _entities.GetEnumerator();
         }
     }
 }

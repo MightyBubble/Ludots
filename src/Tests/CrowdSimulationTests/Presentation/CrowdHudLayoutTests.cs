@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Text.Json.Nodes;
 using Ludots.Core.CrowdSimulation.Presentation;
 using Ludots.Core.CrowdSimulation.Movement;
@@ -172,7 +173,7 @@ public sealed class CrowdHudLayoutTests
         TestDefaults.EnableFog(session);
         session.BlockOnDueReplies = true;
         var live = session;
-        feed = CrowdHudAllocTests.DeployFeed(new S4DeployDemoRuntime(null), () => live);
+        feed = CrowdHudAllocTests.DeployFeed(new CrowdSandboxRuntime(null), () => live);
         var debug = CrowdHudSamplingTests.ShippedDebugView();
         debug.NavPanel = true;
         debug.TelemetryPanel = true;

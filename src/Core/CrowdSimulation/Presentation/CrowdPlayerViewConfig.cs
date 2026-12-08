@@ -11,7 +11,7 @@ namespace Ludots.Core.CrowdSimulation.Presentation;
 /// CrowdSimulationPlayerView.json。缺字段、未知键、越界在装载时失败，不补值。
 /// 颜色只出现在这份配置里。
 /// </summary>
-internal sealed class CrowdPlayerViewConfig
+public sealed class CrowdPlayerViewConfig
 {
     [JsonRequired] public bool MagicBox { get; init; }
     [JsonRequired] public bool FogHide { get; init; }
@@ -158,7 +158,7 @@ internal sealed class CrowdPlayerViewConfig
     }
 }
 
-internal sealed class CrowdPlayerViewActions
+public sealed class CrowdPlayerViewActions
 {
     [JsonRequired] public string NextTeam { get; init; } = "";
     [JsonRequired] public string SelectAll { get; init; } = "";
@@ -217,7 +217,7 @@ internal sealed class CrowdPlayerViewActions
         => CrowdPlayerViewConfig.RequireText($"{path}.actions", field, value);
 }
 
-internal sealed class CrowdPlayerViewColors
+public sealed class CrowdPlayerViewColors
 {
     [JsonRequired] public CrowdDebugRgba Plan { get; init; } = null!;
     [JsonRequired] public CrowdDebugRgba Ink { get; init; } = null!;

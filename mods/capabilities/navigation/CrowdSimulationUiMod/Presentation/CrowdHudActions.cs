@@ -1,4 +1,6 @@
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// 部署演示里 HUD 控件能按的动作号，取自 CrowdSimulationDebug.json、CrowdSimulationDebugView.json、

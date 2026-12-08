@@ -6,15 +6,15 @@ using Ludots.Core.CrowdSimulation.Units;
 using Ludots.Core.Presentation.Fields;
 using Ludots.Core.Presentation.Rendering;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+namespace CrowdSimulationUiMod.Presentation;
 
-/// <summary>S4 演示视图投影器:按视图模式分发(与 S3 的 DemoViewProjector 同形)——
+/// <summary>沙盒部署视图投影器:按视图模式分发(与 CrowdPathInspectorViewProjector 同形)——
 /// 路线 = 主力组(成员最多的带流场组)的流场方向图,可走区域 = 该组导航上下文的遮罩层,
 /// NavMesh 模式不写场(线框走路线通道,由呈现系统画)。会话未激活时不写场。
 /// 流场源逐帧重绑:结构重烘与重规划都会换组、换流场,不能在注册时固化。</summary>
-internal sealed class S4DeployDemoViewProjector : IGlobalFieldVisualProjector
+internal sealed class CrowdSandboxViewProjector : IGlobalFieldVisualProjector
 {
-    private readonly S4DeployDemoRuntime _demo;
+    private readonly CrowdSandboxRuntime _demo;
     private readonly Func<CrowdSimSession?> _sessionSource;
     private readonly CrowdFlowFieldVisualSource _flowSource = new();
     private readonly CrowdFlowFieldVisualProjector _flow;
@@ -28,8 +28,8 @@ internal sealed class S4DeployDemoViewProjector : IGlobalFieldVisualProjector
 
     /// <param name="fogOwnsDecal">为真时路线和 NavMesh 视图不写地形调色板。贴花槽只有一个，调色板和可走遮罩同属 Walkable，
     /// 会先于迷雾被选中；让出后本机座位的迷雾才贴得上地形。</param>
-    public S4DeployDemoViewProjector(
-        S4DeployDemoRuntime demo,
+    public CrowdSandboxViewProjector(
+        CrowdSandboxRuntime demo,
         Func<CrowdSimSession?> sessionSource,
         CrowdTerrainPaletteProjector? terrain = null,
         Func<bool>? fogOwnsDecal = null)

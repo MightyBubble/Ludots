@@ -16,6 +16,8 @@ namespace Ludots.Core.Gameplay.GAS;
 /// </summary>
 public sealed class EffectPhaseSideEffectTransaction : IDisposable
 {
+    private const int InitialLaneCapacity = 64;
+
     public const string CapacityExceededError = "GAS.EFFECT_TRANSACTION.ERR.CapacityExceeded";
     public const string ScopeAlreadyActiveError = "GAS.EFFECT_TRANSACTION.ERR.ScopeAlreadyActive";
     public const string ScopeNotActiveError = "GAS.EFFECT_TRANSACTION.ERR.ScopeNotActive";
@@ -24,7 +26,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
     public const string RelationTargetInvalidError = "GAS.EFFECT_TRANSACTION.ERR.RelationTargetInvalid";
     public const string MissingPresentationEventBufferError = "GAS.GRAPH.ERR.MissingGasPresentationEventBuffer";
 
-    private readonly RelationshipLinkSideEffectJournal _relationshipLinks;
+    private RelationshipLinkSideEffectJournal? _relationshipLinks;
 
     private readonly World _world;
     private readonly TagOps? _tagOps;
@@ -32,127 +34,136 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
     private readonly RuntimeEntitySpawnQueue? _spawnRequests;
     private readonly GasPresentationEventBuffer? _presentationEvents;
     private readonly RootBudgetTable? _rootBudget;
+    private readonly int _maxAttributeEntityCapacity;
+    private readonly int _maxDirtyEntityCapacity;
+    private readonly int _maxEffectRequestCapacity;
+    private readonly int _maxSpawnRequestCapacity;
+    private readonly int _maxPresentationEventCapacity;
+    private readonly int _maxGameplayEventCapacity;
+    private readonly int _maxListenerEntityCapacity;
+    private readonly int _maxRelationParentCapacity;
 
     /// <summary>提交取消标记后强制快道效果下一 slice 出桶；由持有系统注入，未注入时取消仅靠自然到期观察。</summary>
     internal Systems.EffectDueWheel? DueWheel { get; set; }
-    private readonly Entity[] _attributeEntities;
-    private readonly TransactionEntityIndex _attributeIndex;
-    private readonly AttributeBuffer[] _attributeOriginalValues;
-    private readonly AttributeBuffer[] _attributeValues;
-    private readonly ulong[] _attributeChangedMasks;
-        private readonly GameplayAttributeChangedBits[] _attributeChangedOriginalValues;
-    private readonly float[]?[] _highOriginalBase;
-    private readonly float[]?[] _highOriginalCap;
-    private readonly float[]?[] _highOriginalCurrent;
-    private readonly float[]?[] _highStagedCurrent;
+    private Entity[] _attributeEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _attributeIndex;
+    private AttributeBuffer[] _attributeOriginalValues = Array.Empty<AttributeBuffer>();
+    private AttributeBuffer[] _attributeValues = Array.Empty<AttributeBuffer>();
+    private ulong[] _attributeChangedMasks = Array.Empty<ulong>();
+    private GameplayAttributeChangedBits[] _attributeChangedOriginalValues = Array.Empty<GameplayAttributeChangedBits>();
+    private float[]?[] _highOriginalBase = Array.Empty<float[]?>();
+    private float[]?[] _highOriginalCap = Array.Empty<float[]?>();
+    private float[]?[] _highOriginalCurrent = Array.Empty<float[]?>();
+    private float[]?[] _highStagedCurrent = Array.Empty<float[]?>();
     private readonly System.Collections.Generic.List<(int Index, int Slot, float Value)> _highStagedOps = new();
 
-    private readonly GameplayAttributeChangedBits[] _attributeChangedValues;
-    private readonly bool[] _attributeChangedExisted;
-    private readonly Entity[] _dirtyEntities;
-    private readonly TransactionEntityIndex _dirtyIndex;
-    private readonly DirtyFlags[] _dirtyOriginalValues;
-    private readonly EffectRequest[] _stagedEffectRequests;
-    private readonly RuntimeEntitySpawnRequest[] _stagedSpawnRequests;
-    private readonly GasPresentationEvent[] _stagedPresentationEvents;
-    private readonly GameplayEvent[] _stagedGameplayEvents;
-    private readonly Entity[] _gameplayEffectEntities;
-    private readonly TransactionEntityIndex _gameplayEffectIndex;
-    private readonly GameplayEffect[] _gameplayEffectOriginalValues;
-    private readonly GameplayEffect[] _gameplayEffectValues;
-    private readonly Entity[] _tagEntities;
-    private readonly TransactionEntityIndex _tagIndex;
-    private readonly GameplayTagContainer[] _tagOriginalValues;
-    private readonly GameplayTagContainer[] _tagValues;
-    private readonly TagCountContainer[] _tagCountOriginalValues;
-    private readonly TagCountContainer[] _tagCountValues;
-    private readonly DirtyFlags[] _tagDirtyOriginalValues;
-    private readonly DirtyFlags[] _tagDirtyValues;
-    private readonly Entity[] _activeEffectEntities;
-    private readonly TransactionEntityIndex _activeEffectIndex;
-    private readonly ActiveEffectContainer[] _activeEffectOriginalValues;
-    private readonly ActiveEffectContainer[] _activeEffectValues;
-    private readonly Entity[] _destroyedEffects;
-    private readonly TransactionEntityIndex _destroyedEffectIndex;
-    private readonly Entity[] _blackboardFloatEntities;
-    private readonly TransactionEntityIndex _blackboardFloatIndex;
-    private readonly BlackboardFloatBuffer[] _blackboardFloatOriginalValues;
-    private readonly BlackboardFloatBuffer[] _blackboardFloatValues;
-    private readonly Entity[] _blackboardIntEntities;
-    private readonly TransactionEntityIndex _blackboardIntIndex;
-    private readonly BlackboardIntBuffer[] _blackboardIntOriginalValues;
-    private readonly BlackboardIntBuffer[] _blackboardIntValues;
-    private readonly Entity[] _blackboardEntityEntities;
-    private readonly TransactionEntityIndex _blackboardEntityIndex;
-    private readonly BlackboardEntityBuffer[] _blackboardEntityOriginalValues;
-    private readonly BlackboardEntityBuffer[] _blackboardEntityValues;
-    private readonly Entity[] _cancelledEffects;
-    private readonly TransactionEntityIndex _cancelledEffectIndex;
-    private readonly bool[] _cancelledEffectOriginalValues;
-    private readonly Entity[] _aggregateDirtyEntities;
-    private readonly TransactionEntityIndex _aggregateDirtyIndex;
-    private readonly bool[] _aggregateDirtyExisted;
-    private readonly ListenerRegistration[] _listenerRegistrations;
-    private readonly ListenerRemoval[] _listenerRemovals;
-    private readonly Entity[] _listenerEntities;
-    private readonly TransactionEntityIndex _listenerIndex;
-    private readonly TransactionEntityIndex _listenerRegistrationCounts;
-    private readonly TransactionEntityOwnerIndex _listenerRemovalIndex;
-    private readonly EffectPhaseListenerBuffer[] _listenerOriginalValues;
-    private readonly EffectPhaseListenerBuffer[] _listenerValues;
-    private readonly bool[] _listenerExisted;
-    private readonly Entity[] _relationParentEntities;
-    private readonly TransactionEntityIndex _relationParentIndex;
-    private readonly ChildrenBuffer[] _relationParentOriginalValues;
-    private readonly ChildrenBuffer[] _relationParentValues;
-    private readonly bool[] _relationParentExisted;
-    private readonly bool[] _relationParentShouldExist;
-    private readonly Entity[] _relationChildEntities;
-    private readonly TransactionEntityIndex _relationChildIndex;
-    private readonly ChildOf[] _relationChildOriginalValues;
-    private readonly ChildOf[] _relationChildValues;
-    private readonly bool[] _relationChildExisted;
-    private readonly bool[] _relationSnapPositions;
-    private readonly WorldPositionCm[] _relationWorldPositionOriginalValues;
-    private readonly WorldPositionCm[] _relationWorldPositionValues;
-    private readonly bool[] _relationWorldPositionExisted;
-    private readonly PreviousWorldPositionCm[] _relationPreviousPositionOriginalValues;
-    private readonly PreviousWorldPositionCm[] _relationPreviousPositionValues;
-    private readonly bool[] _relationPreviousPositionExisted;
-    private readonly Entity[] _relationSnapSourceEntities;
-    private readonly WorldPositionCm[] _relationSnapSourceWorldPositionOriginalValues;
-    private readonly bool[] _relationSnapSourceWorldPositionExisted;
-    private readonly PreviousWorldPositionCm[] _relationSnapSourcePreviousPositionOriginalValues;
-    private readonly bool[] _relationSnapSourcePreviousPositionExisted;
-    private readonly Ludots.Core.Components.AttachedLocalPose[] _relationAttachedOriginalValues;
-    private readonly Ludots.Core.Components.AttachedLocalPose[] _relationAttachedValues;
-    private readonly bool[] _relationAttachedOriginalExisted;
-    private readonly bool[] _relationAttachedStaged;
-    private readonly bool[] _relationDetachRequested;
-    private readonly byte[] _relationDetachPlacement;
-    private readonly int[] _relationDetachRadiusCm;
-    private readonly bool[] _relationFacingWrite;
-    private readonly FacingDirection[] _relationFacingValues;
-    private readonly bool[] _relationFacingOriginalExisted;
-    private readonly FacingDirection[] _relationFacingOriginalValues;
-    private readonly bool[] _relationAuthorityPendingAttached;
-    private readonly bool[] _relationAuthorityPendingHandback;
-    private readonly byte[] _relationNavMembershipOps;
-    private readonly Ludots.Core.MassNavigation.Runtime.MassNavigationAgent[] _relationNavAgentValues;
-    private readonly bool[] _relationNavAgentOriginalExisted;
-    private readonly Ludots.Core.MassNavigation.Runtime.MassNavigationAgent[] _relationNavAgentOriginalValues;
-    private readonly bool[] _relationNavAgentIndexOriginalExisted;
-    private readonly Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex[] _relationNavAgentIndexOriginalValues;
-    private readonly bool[] _relationNavAgentProfileOriginalExisted;
-    private readonly Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile[] _relationNavAgentProfileOriginalValues;
-    private readonly bool[] _relationSuspendedNavOriginalExisted;
-    private readonly Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership[] _relationSuspendedNavOriginalValues;
-    private readonly int[] _relationParentRingTotal;
-    private readonly ushort[] _relationParentRingSlotsTaken;
+    private GameplayAttributeChangedBits[] _attributeChangedValues = Array.Empty<GameplayAttributeChangedBits>();
+    private bool[] _attributeChangedExisted = Array.Empty<bool>();
+    private Entity[] _dirtyEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _dirtyIndex;
+    private DirtyFlags[] _dirtyOriginalValues = Array.Empty<DirtyFlags>();
+    private EffectRequest[] _stagedEffectRequests = Array.Empty<EffectRequest>();
+    private RuntimeEntitySpawnRequest[] _stagedSpawnRequests = Array.Empty<RuntimeEntitySpawnRequest>();
+    private GasPresentationEvent[] _stagedPresentationEvents = Array.Empty<GasPresentationEvent>();
+    private GameplayEvent[] _stagedGameplayEvents = Array.Empty<GameplayEvent>();
+    private Entity[] _gameplayEffectEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _gameplayEffectIndex;
+    private GameplayEffect[] _gameplayEffectOriginalValues = Array.Empty<GameplayEffect>();
+    private GameplayEffect[] _gameplayEffectValues = Array.Empty<GameplayEffect>();
+    private Entity[] _tagEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _tagIndex;
+    private GameplayTagContainer[] _tagOriginalValues = Array.Empty<GameplayTagContainer>();
+    private GameplayTagContainer[] _tagValues = Array.Empty<GameplayTagContainer>();
+    private TagCountContainer[] _tagCountOriginalValues = Array.Empty<TagCountContainer>();
+    private TagCountContainer[] _tagCountValues = Array.Empty<TagCountContainer>();
+    private DirtyFlags[] _tagDirtyOriginalValues = Array.Empty<DirtyFlags>();
+    private DirtyFlags[] _tagDirtyValues = Array.Empty<DirtyFlags>();
+    private Entity[] _activeEffectEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _activeEffectIndex;
+    private ActiveEffectContainer[] _activeEffectOriginalValues = Array.Empty<ActiveEffectContainer>();
+    private ActiveEffectContainer[] _activeEffectValues = Array.Empty<ActiveEffectContainer>();
+    private Entity[] _destroyedEffects = Array.Empty<Entity>();
+    private TransactionEntityIndex? _destroyedEffectIndex;
+    private Entity[] _blackboardFloatEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _blackboardFloatIndex;
+    private BlackboardFloatBuffer[] _blackboardFloatOriginalValues = Array.Empty<BlackboardFloatBuffer>();
+    private BlackboardFloatBuffer[] _blackboardFloatValues = Array.Empty<BlackboardFloatBuffer>();
+    private Entity[] _blackboardIntEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _blackboardIntIndex;
+    private BlackboardIntBuffer[] _blackboardIntOriginalValues = Array.Empty<BlackboardIntBuffer>();
+    private BlackboardIntBuffer[] _blackboardIntValues = Array.Empty<BlackboardIntBuffer>();
+    private Entity[] _blackboardEntityEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _blackboardEntityIndex;
+    private BlackboardEntityBuffer[] _blackboardEntityOriginalValues = Array.Empty<BlackboardEntityBuffer>();
+    private BlackboardEntityBuffer[] _blackboardEntityValues = Array.Empty<BlackboardEntityBuffer>();
+    private Entity[] _cancelledEffects = Array.Empty<Entity>();
+    private TransactionEntityIndex? _cancelledEffectIndex;
+    private bool[] _cancelledEffectOriginalValues = Array.Empty<bool>();
+    private Entity[] _aggregateDirtyEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _aggregateDirtyIndex;
+    private bool[] _aggregateDirtyExisted = Array.Empty<bool>();
+    private ListenerRegistration[] _listenerRegistrations = Array.Empty<ListenerRegistration>();
+    private ListenerRemoval[] _listenerRemovals = Array.Empty<ListenerRemoval>();
+    private Entity[] _listenerEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _listenerIndex;
+    private TransactionEntityIndex? _listenerRegistrationCounts;
+    private int _listenerRegistrationCountsCapacity;
+    private TransactionEntityOwnerIndex? _listenerRemovalIndex;
+    private EffectPhaseListenerBuffer[] _listenerOriginalValues = Array.Empty<EffectPhaseListenerBuffer>();
+    private EffectPhaseListenerBuffer[] _listenerValues = Array.Empty<EffectPhaseListenerBuffer>();
+    private bool[] _listenerExisted = Array.Empty<bool>();
+    private Entity[] _relationParentEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _relationParentIndex;
+    private ChildrenBuffer[] _relationParentOriginalValues = Array.Empty<ChildrenBuffer>();
+    private ChildrenBuffer[] _relationParentValues = Array.Empty<ChildrenBuffer>();
+    private bool[] _relationParentExisted = Array.Empty<bool>();
+    private bool[] _relationParentShouldExist = Array.Empty<bool>();
+    private Entity[] _relationChildEntities = Array.Empty<Entity>();
+    private TransactionEntityIndex? _relationChildIndex;
+    private ChildOf[] _relationChildOriginalValues = Array.Empty<ChildOf>();
+    private ChildOf[] _relationChildValues = Array.Empty<ChildOf>();
+    private bool[] _relationChildExisted = Array.Empty<bool>();
+    private bool[] _relationSnapPositions = Array.Empty<bool>();
+    private WorldPositionCm[] _relationWorldPositionOriginalValues = Array.Empty<WorldPositionCm>();
+    private WorldPositionCm[] _relationWorldPositionValues = Array.Empty<WorldPositionCm>();
+    private bool[] _relationWorldPositionExisted = Array.Empty<bool>();
+    private PreviousWorldPositionCm[] _relationPreviousPositionOriginalValues = Array.Empty<PreviousWorldPositionCm>();
+    private PreviousWorldPositionCm[] _relationPreviousPositionValues = Array.Empty<PreviousWorldPositionCm>();
+    private bool[] _relationPreviousPositionExisted = Array.Empty<bool>();
+    private Entity[] _relationSnapSourceEntities = Array.Empty<Entity>();
+    private WorldPositionCm[] _relationSnapSourceWorldPositionOriginalValues = Array.Empty<WorldPositionCm>();
+    private bool[] _relationSnapSourceWorldPositionExisted = Array.Empty<bool>();
+    private PreviousWorldPositionCm[] _relationSnapSourcePreviousPositionOriginalValues = Array.Empty<PreviousWorldPositionCm>();
+    private bool[] _relationSnapSourcePreviousPositionExisted = Array.Empty<bool>();
+    private Ludots.Core.Components.AttachedLocalPose[] _relationAttachedOriginalValues = Array.Empty<Ludots.Core.Components.AttachedLocalPose>();
+    private Ludots.Core.Components.AttachedLocalPose[] _relationAttachedValues = Array.Empty<Ludots.Core.Components.AttachedLocalPose>();
+    private bool[] _relationAttachedOriginalExisted = Array.Empty<bool>();
+    private bool[] _relationAttachedStaged = Array.Empty<bool>();
+    private bool[] _relationDetachRequested = Array.Empty<bool>();
+    private byte[] _relationDetachPlacement = Array.Empty<byte>();
+    private int[] _relationDetachRadiusCm = Array.Empty<int>();
+    private bool[] _relationFacingWrite = Array.Empty<bool>();
+    private FacingDirection[] _relationFacingValues = Array.Empty<FacingDirection>();
+    private bool[] _relationFacingOriginalExisted = Array.Empty<bool>();
+    private FacingDirection[] _relationFacingOriginalValues = Array.Empty<FacingDirection>();
+    private bool[] _relationAuthorityPendingAttached = Array.Empty<bool>();
+    private bool[] _relationAuthorityPendingHandback = Array.Empty<bool>();
+    private byte[] _relationNavMembershipOps = Array.Empty<byte>();
+    private Ludots.Core.MassNavigation.Runtime.MassNavigationAgent[] _relationNavAgentValues = Array.Empty<Ludots.Core.MassNavigation.Runtime.MassNavigationAgent>();
+    private bool[] _relationNavAgentOriginalExisted = Array.Empty<bool>();
+    private Ludots.Core.MassNavigation.Runtime.MassNavigationAgent[] _relationNavAgentOriginalValues = Array.Empty<Ludots.Core.MassNavigation.Runtime.MassNavigationAgent>();
+    private bool[] _relationNavAgentIndexOriginalExisted = Array.Empty<bool>();
+    private Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex[] _relationNavAgentIndexOriginalValues = Array.Empty<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex>();
+    private bool[] _relationNavAgentProfileOriginalExisted = Array.Empty<bool>();
+    private Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile[] _relationNavAgentProfileOriginalValues = Array.Empty<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile>();
+    private bool[] _relationSuspendedNavOriginalExisted = Array.Empty<bool>();
+    private Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership[] _relationSuspendedNavOriginalValues = Array.Empty<Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership>();
+    private int[] _relationParentRingTotal = Array.Empty<int>();
+    private ushort[] _relationParentRingSlotsTaken = Array.Empty<ushort>();
     private readonly Ludots.Core.Movement.PoseAuthorityArbiter? _poseAuthorityArbiter;
     private readonly AttributeAggregateDirtyRegistry? _aggregateDirty;
-    private CommandBuffer _structuralCommands;
-    private readonly CommandBuffer _structuralRollbackCommands;
+    private CommandBuffer? _structuralCommands;
+    private CommandBuffer? _structuralRollbackCommands;
     private readonly int _structuralCommandCapacity;
     private int _attributeCount;
     private int _dirtyEntityCount;
@@ -207,127 +218,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         _spawnRequests = spawnRequests;
         _presentationEvents = presentationEvents;
         _rootBudget = rootBudget;
-        _attributeEntities = new Entity[attributeEntityCapacity];
-        _attributeIndex = new TransactionEntityIndex(_attributeEntities.Length);
-        _attributeOriginalValues = new AttributeBuffer[attributeEntityCapacity];
-        _attributeValues = new AttributeBuffer[attributeEntityCapacity];
-        _attributeChangedMasks = new ulong[attributeEntityCapacity];
-        _attributeChangedOriginalValues = new GameplayAttributeChangedBits[attributeEntityCapacity];
-        _highOriginalBase = new float[attributeEntityCapacity][];
-        _highOriginalCap = new float[attributeEntityCapacity][];
-        _highOriginalCurrent = new float[attributeEntityCapacity][];
-        _highStagedCurrent = new float[attributeEntityCapacity][];
-
-
-        _attributeChangedValues = new GameplayAttributeChangedBits[attributeEntityCapacity];
-        _attributeChangedExisted = new bool[attributeEntityCapacity];
-        _dirtyEntities = new Entity[attributeEntityCapacity + 1];
-        _dirtyIndex = new TransactionEntityIndex(_dirtyEntities.Length);
-        _dirtyOriginalValues = new DirtyFlags[attributeEntityCapacity + 1];
-        _stagedEffectRequests = new EffectRequest[effectRequests?.TotalCapacity ?? 1];
-        _stagedSpawnRequests = new RuntimeEntitySpawnRequest[spawnRequests?.Capacity ?? 1];
-        _stagedPresentationEvents = new GasPresentationEvent[presentationEvents?.Capacity ?? 1];
-        _stagedGameplayEvents = new GameplayEvent[GasConstants.MAX_GAMEPLAY_EVENTS_PER_FRAME];
-        _gameplayEffectEntities = new Entity[attributeEntityCapacity];
-        _gameplayEffectIndex = new TransactionEntityIndex(_gameplayEffectEntities.Length);
-        _gameplayEffectOriginalValues = new GameplayEffect[attributeEntityCapacity];
-        _gameplayEffectValues = new GameplayEffect[attributeEntityCapacity];
-        _tagEntities = new Entity[attributeEntityCapacity];
-        _tagIndex = new TransactionEntityIndex(_tagEntities.Length);
-        _tagOriginalValues = new GameplayTagContainer[attributeEntityCapacity];
-        _tagValues = new GameplayTagContainer[attributeEntityCapacity];
-        _tagCountOriginalValues = new TagCountContainer[attributeEntityCapacity];
-        _tagCountValues = new TagCountContainer[attributeEntityCapacity];
-        _tagDirtyOriginalValues = new DirtyFlags[attributeEntityCapacity];
-        _tagDirtyValues = new DirtyFlags[attributeEntityCapacity];
-        _activeEffectEntities = new Entity[attributeEntityCapacity];
-        _activeEffectIndex = new TransactionEntityIndex(_activeEffectEntities.Length);
-        _activeEffectOriginalValues = new ActiveEffectContainer[attributeEntityCapacity];
-        _activeEffectValues = new ActiveEffectContainer[attributeEntityCapacity];
-        _destroyedEffects = new Entity[attributeEntityCapacity];
-        _destroyedEffectIndex = new TransactionEntityIndex(_destroyedEffects.Length);
-        _blackboardFloatEntities = new Entity[attributeEntityCapacity];
-        _blackboardFloatIndex = new TransactionEntityIndex(_blackboardFloatEntities.Length);
-        _blackboardFloatOriginalValues = new BlackboardFloatBuffer[attributeEntityCapacity];
-        _blackboardFloatValues = new BlackboardFloatBuffer[attributeEntityCapacity];
-        _blackboardIntEntities = new Entity[attributeEntityCapacity];
-        _blackboardIntIndex = new TransactionEntityIndex(_blackboardIntEntities.Length);
-        _blackboardIntOriginalValues = new BlackboardIntBuffer[attributeEntityCapacity];
-        _blackboardIntValues = new BlackboardIntBuffer[attributeEntityCapacity];
-        _blackboardEntityEntities = new Entity[attributeEntityCapacity];
-        _blackboardEntityIndex = new TransactionEntityIndex(_blackboardEntityEntities.Length);
-        _blackboardEntityOriginalValues = new BlackboardEntityBuffer[attributeEntityCapacity];
-        _blackboardEntityValues = new BlackboardEntityBuffer[attributeEntityCapacity];
-        _cancelledEffects = new Entity[attributeEntityCapacity];
-        _cancelledEffectIndex = new TransactionEntityIndex(_cancelledEffects.Length);
-        _cancelledEffectOriginalValues = new bool[attributeEntityCapacity];
-        _aggregateDirtyEntities = new Entity[attributeEntityCapacity];
-        _aggregateDirtyIndex = new TransactionEntityIndex(_aggregateDirtyEntities.Length);
-        _aggregateDirtyExisted = new bool[attributeEntityCapacity];
-        _listenerRegistrations = new ListenerRegistration[attributeEntityCapacity];
-        int listenerEntityCapacity = checked(attributeEntityCapacity * 2);
-        _listenerRemovals = new ListenerRemoval[listenerEntityCapacity];
-        _listenerRemovalIndex = new TransactionEntityOwnerIndex(listenerEntityCapacity);
-        _listenerRegistrationCounts = new TransactionEntityIndex(listenerEntityCapacity);
-        _listenerEntities = new Entity[listenerEntityCapacity];
-        _listenerIndex = new TransactionEntityIndex(_listenerEntities.Length);
-        _listenerOriginalValues = new EffectPhaseListenerBuffer[listenerEntityCapacity];
-        _listenerValues = new EffectPhaseListenerBuffer[listenerEntityCapacity];
-        _listenerExisted = new bool[listenerEntityCapacity];
-        int relationParentCapacity = checked(attributeEntityCapacity * 2);
-        _relationParentEntities = new Entity[relationParentCapacity];
-        _relationParentIndex = new TransactionEntityIndex(_relationParentEntities.Length);
-        _relationParentOriginalValues = new ChildrenBuffer[relationParentCapacity];
-        _relationParentValues = new ChildrenBuffer[relationParentCapacity];
-        _relationParentExisted = new bool[relationParentCapacity];
-        _relationParentShouldExist = new bool[relationParentCapacity];
-        _relationChildEntities = new Entity[attributeEntityCapacity];
-        _relationChildIndex = new TransactionEntityIndex(_relationChildEntities.Length);
-        _relationChildOriginalValues = new ChildOf[attributeEntityCapacity];
-        _relationChildValues = new ChildOf[attributeEntityCapacity];
-        _relationChildExisted = new bool[attributeEntityCapacity];
-        _relationSnapPositions = new bool[attributeEntityCapacity];
-        _relationWorldPositionOriginalValues = new WorldPositionCm[attributeEntityCapacity];
-        _relationWorldPositionValues = new WorldPositionCm[attributeEntityCapacity];
-        _relationWorldPositionExisted = new bool[attributeEntityCapacity];
-        _relationPreviousPositionOriginalValues = new PreviousWorldPositionCm[attributeEntityCapacity];
-        _relationPreviousPositionValues = new PreviousWorldPositionCm[attributeEntityCapacity];
-        _relationPreviousPositionExisted = new bool[attributeEntityCapacity];
-        _relationSnapSourceEntities = new Entity[attributeEntityCapacity];
-        _relationSnapSourceWorldPositionOriginalValues = new WorldPositionCm[attributeEntityCapacity];
-        _relationSnapSourceWorldPositionExisted = new bool[attributeEntityCapacity];
-        _relationSnapSourcePreviousPositionOriginalValues = new PreviousWorldPositionCm[attributeEntityCapacity];
-        _relationSnapSourcePreviousPositionExisted = new bool[attributeEntityCapacity];
-        _relationAttachedOriginalValues = new Ludots.Core.Components.AttachedLocalPose[attributeEntityCapacity];
-        _relationAttachedValues = new Ludots.Core.Components.AttachedLocalPose[attributeEntityCapacity];
-        _relationAttachedOriginalExisted = new bool[attributeEntityCapacity];
-        _relationAttachedStaged = new bool[attributeEntityCapacity];
-        _relationDetachRequested = new bool[attributeEntityCapacity];
-        _relationDetachPlacement = new byte[attributeEntityCapacity];
-        _relationDetachRadiusCm = new int[attributeEntityCapacity];
-        _relationFacingWrite = new bool[attributeEntityCapacity];
-        _relationFacingValues = new FacingDirection[attributeEntityCapacity];
-        _relationFacingOriginalExisted = new bool[attributeEntityCapacity];
-        _relationFacingOriginalValues = new FacingDirection[attributeEntityCapacity];
-        _relationAuthorityPendingAttached = new bool[attributeEntityCapacity];
-        _relationAuthorityPendingHandback = new bool[attributeEntityCapacity];
-        _relationNavMembershipOps = new byte[attributeEntityCapacity];
-        _relationNavAgentValues = new Ludots.Core.MassNavigation.Runtime.MassNavigationAgent[attributeEntityCapacity];
-        _relationNavAgentOriginalExisted = new bool[attributeEntityCapacity];
-        _relationNavAgentOriginalValues = new Ludots.Core.MassNavigation.Runtime.MassNavigationAgent[attributeEntityCapacity];
-        _relationNavAgentIndexOriginalExisted = new bool[attributeEntityCapacity];
-        _relationNavAgentIndexOriginalValues = new Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex[attributeEntityCapacity];
-        _relationNavAgentProfileOriginalExisted = new bool[attributeEntityCapacity];
-        _relationNavAgentProfileOriginalValues = new Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile[attributeEntityCapacity];
-        _relationSuspendedNavOriginalExisted = new bool[attributeEntityCapacity];
-        _relationSuspendedNavOriginalValues = new Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership[attributeEntityCapacity];
-        _relationParentRingTotal = new int[relationParentCapacity];
-        _relationParentRingSlotsTaken = new ushort[relationParentCapacity];
+        _maxAttributeEntityCapacity = attributeEntityCapacity;
+        _maxDirtyEntityCapacity = checked(attributeEntityCapacity + 1);
+        _maxEffectRequestCapacity = effectRequests?.TotalCapacity ?? 1;
+        _maxSpawnRequestCapacity = spawnRequests?.Capacity ?? 1;
+        _maxPresentationEventCapacity = presentationEvents?.Capacity ?? 1;
+        _maxGameplayEventCapacity = GasConstants.MAX_GAMEPLAY_EVENTS_PER_FRAME;
+        _maxListenerEntityCapacity = checked(attributeEntityCapacity * 2);
+        _maxRelationParentCapacity = checked(attributeEntityCapacity * 2);
         _poseAuthorityArbiter = poseAuthorityArbiter;
-        _structuralCommandCapacity = checked(attributeEntityCapacity * 16);
-        _structuralCommands = new CommandBuffer(_structuralCommandCapacity);
-        _structuralRollbackCommands = new CommandBuffer(_structuralCommandCapacity);
-        _relationshipLinks = new RelationshipLinkSideEffectJournal(attributeEntityCapacity);
+        _structuralCommandCapacity = Math.Min(InitialLaneCapacity, checked(attributeEntityCapacity * 16));
     }
 
     public bool IsActive { get; private set; }
@@ -360,7 +260,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         _listenerEntityCount = 0;
         _relationParentCount = 0;
         _relationChildCount = 0;
-        _relationshipLinks.Clear();
+        _relationshipLinks?.Clear();
         _gameplayEventBus = null;
         _worldCommitStarted = false;
         _externalCommitStarted = false;
@@ -371,64 +271,92 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         IsActive = true;
     }
 
-    public bool HasPendingRelationshipLinks => _relationshipLinks.HasPending;
+    public bool HasPendingRelationshipLinks => _relationshipLinks != null && _relationshipLinks.HasPending;
 
     internal void ApplyStagedRelationshipLinks()
     {
         RequireActive();
-        _relationshipLinks.Commit();
+        _relationshipLinks?.Commit();
     }
 
     public void StageRelationshipEnsureLink(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int typeId)
     {
         RequireActive();
-        _relationshipLinks.StageEnsure(runtime, source, target, typeId);
+        EnsureRelationshipLinks().StageEnsure(runtime, source, target, typeId);
     }
 
     public void StageRelationshipRemoveLink(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int typeId)
     {
         RequireActive();
-        _relationshipLinks.StageRemove(runtime, source, target, typeId);
+        EnsureRelationshipLinks().StageRemove(runtime, source, target, typeId);
     }
 
     public short StageRelationshipSetMetric(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int typeId, int metricId, int value)
     {
         RequireActive();
-        return _relationshipLinks.StageSetMetric(runtime, source, target, typeId, metricId, value);
+        return EnsureRelationshipLinks().StageSetMetric(runtime, source, target, typeId, metricId, value);
     }
 
     public short StageRelationshipAddMetric(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int typeId, int metricId, int delta)
     {
         RequireActive();
-        return _relationshipLinks.StageAddMetric(runtime, source, target, typeId, metricId, delta);
+        return EnsureRelationshipLinks().StageAddMetric(runtime, source, target, typeId, metricId, delta);
     }
 
     public void StageRelationshipSetFlag(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int typeId, int flagId, bool enabled)
     {
         RequireActive();
-        _relationshipLinks.StageSetFlag(runtime, source, target, typeId, flagId, enabled);
+        EnsureRelationshipLinks().StageSetFlag(runtime, source, target, typeId, flagId, enabled);
     }
 
     public bool TryReadRelationshipHasLink(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int typeId, out bool hasLink)
-        => _relationshipLinks.TryReadHasLink(runtime, source, target, typeId, out hasLink);
+    {
+        if (_relationshipLinks == null)
+        {
+            hasLink = false;
+            return false;
+        }
+
+        return _relationshipLinks.TryReadHasLink(runtime, source, target, typeId, out hasLink);
+    }
 
     public bool TryReadRelationshipMetric(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int metricId, int typeId, out short value)
-        => _relationshipLinks.TryReadMetric(runtime, source, target, metricId, typeId, out value);
+    {
+        if (_relationshipLinks == null)
+        {
+            value = 0;
+            return false;
+        }
+
+        return _relationshipLinks.TryReadMetric(runtime, source, target, metricId, typeId, out value);
+    }
 
     public bool TryReadRelationshipFlag(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int flagId, int typeId, out bool enabled)
-        => _relationshipLinks.TryReadFlag(runtime, source, target, flagId, typeId, out enabled);
+    {
+        if (_relationshipLinks == null)
+        {
+            enabled = false;
+            return false;
+        }
+
+        return _relationshipLinks.TryReadFlag(runtime, source, target, flagId, typeId, out enabled);
+    }
 
     public void AdjustRelationshipOutgoing(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, int typeId, Span<Entity> buffer, ref int count, ref int dropped)
-        => _relationshipLinks.AdjustOutgoing(runtime, source, typeId, buffer, ref count, ref dropped);
+    {
+        _relationshipLinks?.AdjustOutgoing(runtime, source, typeId, buffer, ref count, ref dropped);
+    }
 
     public void AdjustRelationshipIncoming(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity target, int typeId, Span<Entity> buffer, ref int count, ref int dropped)
-        => _relationshipLinks.AdjustIncoming(runtime, target, typeId, buffer, ref count, ref dropped);
+    {
+        _relationshipLinks?.AdjustIncoming(runtime, target, typeId, buffer, ref count, ref dropped);
+    }
 
     public void RebuildRelationshipBetweenPair(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity source, Entity target, int typeId, Span<Entity> buffer, out int count, out int dropped)
-        => _relationshipLinks.RebuildBetweenPair(runtime, source, target, typeId, buffer, out count, out dropped);
+        => EnsureRelationshipLinks().RebuildBetweenPair(runtime, source, target, typeId, buffer, out count, out dropped);
 
     public void KeepRelationshipMutual(Ludots.Core.Gameplay.Relationships.RelationshipRuntime runtime, Entity second, int typeId, Span<Entity> buffer, ref int count)
-        => _relationshipLinks.KeepMutual(runtime, second, typeId, buffer, ref count);
+        => EnsureRelationshipLinks().KeepMutual(runtime, second, typeId, buffer, ref count);
 
     public void StageSetParent(Entity subject, Entity parent, bool snapSubjectToParentPosition)
     {
@@ -448,20 +376,24 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         int childIndex = GetOrAddRelationChild(subject);
         Entity currentParent = _relationChildValues[childIndex].Parent;
         int newParentIndex = GetOrAddRelationParent(parent);
-        ref ChildrenBuffer newParentChildren = ref _relationParentValues[newParentIndex];
-        bool alreadyContained = newParentChildren.Contains(in subject);
-        if (!alreadyContained && newParentChildren.Count >= GasConstants.MAX_CHILDREN_BUFFER_CAPACITY)
+        bool alreadyContained = _relationParentValues[newParentIndex].Contains(in subject);
+        if (!alreadyContained && _relationParentValues[newParentIndex].Count >= GasConstants.MAX_CHILDREN_BUFFER_CAPACITY)
         {
             throw new InvalidOperationException(
                 $"{CapacityExceededError}: destination=ChildrenBuffer, entity={parent.Id}, capacity={GasConstants.MAX_CHILDREN_BUFFER_CAPACITY}.");
         }
 
+        int oldParentIndex = -1;
         if (currentParent != Entity.Null && currentParent != parent && _world.IsAlive(currentParent))
         {
-            int oldParentIndex = GetOrAddRelationParent(currentParent);
+            oldParentIndex = GetOrAddRelationParent(currentParent);
+        }
+
+        if (oldParentIndex >= 0)
+        {
             _relationParentValues[oldParentIndex].Remove(in subject);
         }
-        if (!alreadyContained && !newParentChildren.Add(in subject))
+        if (!alreadyContained && !_relationParentValues[newParentIndex].Add(in subject))
         {
             throw new InvalidOperationException("GAS.EFFECT_TRANSACTION.ERR.ValidatedRelationCommitFailed");
         }
@@ -515,20 +447,24 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
 
         Entity currentParent = _relationChildValues[childIndex].Parent;
         int newParentIndex = GetOrAddRelationParent(parent);
-        ref ChildrenBuffer newParentChildren = ref _relationParentValues[newParentIndex];
-        bool alreadyContained = newParentChildren.Contains(in subject);
-        if (!alreadyContained && newParentChildren.Count >= GasConstants.MAX_CHILDREN_BUFFER_CAPACITY)
+        bool alreadyContained = _relationParentValues[newParentIndex].Contains(in subject);
+        if (!alreadyContained && _relationParentValues[newParentIndex].Count >= GasConstants.MAX_CHILDREN_BUFFER_CAPACITY)
         {
             throw new InvalidOperationException(
                 $"{CapacityExceededError}: destination=ChildrenBuffer, entity={parent.Id}, capacity={GasConstants.MAX_CHILDREN_BUFFER_CAPACITY}.");
         }
 
+        int oldParentIndex = -1;
         if (currentParent != Entity.Null && currentParent != parent && _world.IsAlive(currentParent))
         {
-            int oldParentIndex = GetOrAddRelationParent(currentParent);
+            oldParentIndex = GetOrAddRelationParent(currentParent);
+        }
+
+        if (oldParentIndex >= 0)
+        {
             _relationParentValues[oldParentIndex].Remove(in subject);
         }
-        if (!alreadyContained && !newParentChildren.Add(in subject))
+        if (!alreadyContained && !_relationParentValues[newParentIndex].Add(in subject))
         {
             throw new InvalidOperationException("GAS.EFFECT_TRANSACTION.ERR.ValidatedRelationCommitFailed");
         }
@@ -880,13 +816,14 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             throw new InvalidOperationException("GAS.GRAPH.ERR.MissingEffectRequestQueue");
         }
-        if (_effectRequestCount >= _stagedEffectRequests.Length ||
+        if (_effectRequestCount >= _maxEffectRequestCapacity ||
             _effectRequestCount >= _effectRequests.AvailableCapacity)
         {
             throw new InvalidOperationException(
                 $"{CapacityExceededError}: destination=EffectRequestQueue, staged={_effectRequestCount + 1}, available={_effectRequests.AvailableCapacity}.");
         }
 
+        EnsureEffectRequestCapacity(_effectRequestCount + 1);
         _stagedEffectRequests[_effectRequestCount++] = request;
     }
 
@@ -914,13 +851,14 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             throw new InvalidOperationException("CreateProjectile requires RuntimeEntitySpawnQueue in BuiltinHandlerExecutionContext.");
         }
-        if (_spawnRequestCount >= _stagedSpawnRequests.Length ||
+        if (_spawnRequestCount >= _maxSpawnRequestCapacity ||
             _spawnRequestCount >= _spawnRequests.FreeCapacity)
         {
             throw new InvalidOperationException(
                 $"{CapacityExceededError}: destination=RuntimeEntitySpawnQueue, staged={_spawnRequestCount + 1}, available={_spawnRequests.FreeCapacity}.");
         }
 
+        EnsureSpawnRequestCapacity(_spawnRequestCount + 1);
         _stagedSpawnRequests[_spawnRequestCount++] = request;
     }
 
@@ -931,13 +869,14 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             throw new InvalidOperationException(MissingPresentationEventBufferError);
         }
-        if (_presentationEventCount >= _stagedPresentationEvents.Length ||
+        if (_presentationEventCount >= _maxPresentationEventCapacity ||
             _presentationEventCount >= _presentationEvents.AvailableCapacity)
         {
             throw new InvalidOperationException(
                 $"{CapacityExceededError}: destination=GasPresentationEventBuffer, staged={_presentationEventCount + 1}, available={_presentationEvents.AvailableCapacity}.");
         }
 
+        EnsurePresentationEventCapacity(_presentationEventCount + 1);
         _stagedPresentationEvents[_presentationEventCount++] = presentationEvent;
     }
 
@@ -954,13 +893,14 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         }
 
         _gameplayEventBus = eventBus;
-        if (_gameplayEventCount >= _stagedGameplayEvents.Length ||
+        if (_gameplayEventCount >= _maxGameplayEventCapacity ||
             _gameplayEventCount >= eventBus.AvailableNextCapacity)
         {
             throw new InvalidOperationException(
                 $"{CapacityExceededError}: destination=GameplayEventBus, staged={_gameplayEventCount + 1}, available={eventBus.AvailableNextCapacity}.");
         }
 
+        EnsureGameplayEventCapacity(_gameplayEventCount + 1);
         _stagedGameplayEvents[_gameplayEventCount++] = gameplayEvent;
     }
 
@@ -1108,17 +1048,18 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
     public void StageEffectDestroy(Entity effect)
     {
         RequireActive();
-        if (!_world.IsAlive(effect) || _destroyedEffectIndex.Contains(effect))
+        if (!_world.IsAlive(effect) || (_destroyedEffectIndex != null && _destroyedEffectIndex.Contains(effect)))
         {
             return;
         }
-        if (_destroyedEffectCount >= _destroyedEffects.Length)
+        if (_destroyedEffectCount >= _maxAttributeEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=DestroyedEffects, staged={_destroyedEffectCount + 1}, capacity={_destroyedEffects.Length}.");
+                $"{CapacityExceededError}: destination=DestroyedEffects, staged={_destroyedEffectCount + 1}, capacity={_maxAttributeEntityCapacity}.");
         }
 
-        _destroyedEffectIndex.Add(effect, _destroyedEffectCount);
+        EnsureDestroyedEffectCapacity(_destroyedEffectCount + 1);
+        _destroyedEffectIndex!.Add(effect, _destroyedEffectCount);
 
         _destroyedEffects[_destroyedEffectCount++] = effect;
     }
@@ -1198,17 +1139,18 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 !_world.Has<EffectTemplateRef>(effect) ||
                 !_world.Has<GameplayEffect>(effect) ||
                 _world.Get<EffectTemplateRef>(effect).TemplateId != templateId ||
-                _cancelledEffectIndex.Contains(effect))
+                (_cancelledEffectIndex != null && _cancelledEffectIndex.Contains(effect)))
             {
                 continue;
             }
-            if (_cancelledEffectCount >= _cancelledEffects.Length)
+            if (_cancelledEffectCount >= _maxAttributeEntityCapacity)
             {
                 throw new InvalidOperationException(
-                    $"{CapacityExceededError}: destination=EffectCancellations, staged={_cancelledEffectCount + 1}, capacity={_cancelledEffects.Length}.");
+                    $"{CapacityExceededError}: destination=EffectCancellations, staged={_cancelledEffectCount + 1}, capacity={_maxAttributeEntityCapacity}.");
             }
 
-            _cancelledEffectIndex.Add(effect, _cancelledEffectCount);
+            EnsureCancelledEffectCapacity(_cancelledEffectCount + 1);
+            _cancelledEffectIndex!.Add(effect, _cancelledEffectCount);
 
             _cancelledEffects[_cancelledEffectCount++] = effect;
             GameplayEffect gameplayEffect = TryGetGameplayEffectState(effect, out GameplayEffect stagedEffect)
@@ -1233,16 +1175,17 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             throw new InvalidOperationException(
                 $"GAS.EFFECT_TRANSACTION.ERR.AggregateTargetInvalid: entity={target.Id}.");
         }
-        if (_aggregateDirtyIndex.Contains(target))
+        if (_aggregateDirtyIndex != null && _aggregateDirtyIndex.Contains(target))
         {
             return;
         }
-        if (_aggregateDirtyCount >= _aggregateDirtyEntities.Length)
+        if (_aggregateDirtyCount >= _maxAttributeEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=AggregateDirtyTargets, staged={_aggregateDirtyCount + 1}, capacity={_aggregateDirtyEntities.Length}.");
+                $"{CapacityExceededError}: destination=AggregateDirtyTargets, staged={_aggregateDirtyCount + 1}, capacity={_maxAttributeEntityCapacity}.");
         }
-        _aggregateDirtyIndex.Add(target, _aggregateDirtyCount);
+        EnsureAggregateDirtyCapacity(_aggregateDirtyCount + 1);
+        _aggregateDirtyIndex!.Add(target, _aggregateDirtyCount);
         _aggregateDirtyEntities[_aggregateDirtyCount++] = target;
     }
 
@@ -1268,12 +1211,13 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 setup.GraphProgramIds[listenerIndex],
                 setup.EventTagIds[listenerIndex]);
         }
-        if (_listenerRegistrationCount >= _listenerRegistrations.Length)
+        if (_listenerRegistrationCount >= _maxAttributeEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=ListenerRegistrations, staged={_listenerRegistrationCount + 1}, capacity={_listenerRegistrations.Length}.");
+                $"{CapacityExceededError}: destination=ListenerRegistrations, staged={_listenerRegistrationCount + 1}, capacity={_maxAttributeEntityCapacity}.");
         }
 
+        EnsureListenerRegistrationCapacity(_listenerRegistrationCount + 1);
         _listenerRegistrations[_listenerRegistrationCount++] = new ListenerRegistration
         {
             Context = context,
@@ -1298,17 +1242,18 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             return;
         }
-        if (_listenerRemovalIndex.Contains(entity, ownerEffectId))
+        if (_listenerRemovalIndex != null && _listenerRemovalIndex.Contains(entity, ownerEffectId))
         {
             return;
         }
-        if (_listenerRemovalCount >= _listenerRemovals.Length)
+        if (_listenerRemovalCount >= _maxListenerEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=ListenerRemovals, staged={_listenerRemovalCount + 1}, capacity={_listenerRemovals.Length}.");
+                $"{CapacityExceededError}: destination=ListenerRemovals, staged={_listenerRemovalCount + 1}, capacity={_maxListenerEntityCapacity}.");
         }
 
-        _listenerRemovalIndex.Add(entity, ownerEffectId, _listenerRemovalCount);
+        EnsureListenerRemovalCapacity(_listenerRemovalCount + 1);
+        _listenerRemovalIndex!.Add(entity, ownerEffectId, _listenerRemovalCount);
         _listenerRemovals[_listenerRemovalCount++] = new ListenerRemoval
         {
             Entity = entity,
@@ -1324,18 +1269,19 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             throw new InvalidOperationException(TagOps.MissingDirtyFlagsError);
         }
 
-        if (_dirtyIndex.Contains(entity))
+        if (_dirtyIndex != null && _dirtyIndex.Contains(entity))
         {
             return;
         }
 
-        if (_dirtyEntityCount >= _dirtyEntities.Length)
+        if (_dirtyEntityCount >= _maxDirtyEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=DirtyEntityQueue, staged={_dirtyEntityCount + 1}, capacity={_dirtyEntities.Length}.");
+                $"{CapacityExceededError}: destination=DirtyEntityQueue, staged={_dirtyEntityCount + 1}, capacity={_maxDirtyEntityCapacity}.");
         }
 
-        _dirtyIndex.Add(entity, _dirtyEntityCount);
+        EnsureDirtyEntityCapacity(_dirtyEntityCount + 1);
+        _dirtyIndex!.Add(entity, _dirtyEntityCount);
 
         _dirtyEntities[_dirtyEntityCount++] = entity;
     }
@@ -1357,7 +1303,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 _aggregateDirtyExisted[i] = !_aggregateDirty!.MarkDirty(_aggregateDirtyEntities[i]);
             }
 
-            if (_structuralCommands.Size > 0)
+            if (_structuralCommands is { Size: > 0 })
             {
                 _structuralCommands.Playback(_world);
             }
@@ -1521,7 +1467,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             return;
         }
 
-        _relationshipLinks.RollbackIfApplied();
+        _relationshipLinks?.RollbackIfApplied();
         if (_externalCommitStarted)
         {
             RollbackExternalWrites();
@@ -1580,15 +1526,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             throw new InvalidOperationException(TagOps.MissingDirtyFlagsError);
         }
-        if (_attributeCount >= _attributeEntities.Length)
+        if (_attributeCount >= _maxAttributeEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=AttributeTargets, staged={_attributeCount + 1}, capacity={_attributeEntities.Length}.");
+                $"{CapacityExceededError}: destination=AttributeTargets, staged={_attributeCount + 1}, capacity={_maxAttributeEntityCapacity}.");
         }
 
+        EnsureAttributeCapacity(_attributeCount + 1);
         int index = _attributeCount++;
         _attributeEntities[index] = entity;
-        _attributeIndex.Add(entity, index);
+        _attributeIndex!.Add(entity, index);
         _attributeOriginalValues[index] = _world.Get<AttributeBuffer>(entity);
         CaptureHighOriginalRow(index, entity);
 
@@ -1611,15 +1558,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             throw new InvalidOperationException(
                 $"GAS.EFFECT_TRANSACTION.ERR.GameplayEffectInvalid: entity={entity.Id}.");
         }
-        if (_gameplayEffectCount >= _gameplayEffectEntities.Length)
+        if (_gameplayEffectCount >= _maxAttributeEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=GameplayEffects, staged={_gameplayEffectCount + 1}, capacity={_gameplayEffectEntities.Length}.");
+                $"{CapacityExceededError}: destination=GameplayEffects, staged={_gameplayEffectCount + 1}, capacity={_maxAttributeEntityCapacity}.");
         }
 
+        EnsureGameplayEffectCapacity(_gameplayEffectCount + 1);
         int index = _gameplayEffectCount++;
         _gameplayEffectEntities[index] = entity;
-        _gameplayEffectIndex.Add(entity, index);
+        _gameplayEffectIndex!.Add(entity, index);
         _gameplayEffectOriginalValues[index] = _world.Get<GameplayEffect>(entity);
         _gameplayEffectValues[index] = _gameplayEffectOriginalValues[index];
         return index;
@@ -1640,15 +1588,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             throw new InvalidOperationException(TagOps.MissingDirtyFlagsError);
         }
-        if (_tagEntityCount >= _tagEntities.Length)
+        if (_tagEntityCount >= _maxAttributeEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=TagEntities, staged={_tagEntityCount + 1}, capacity={_tagEntities.Length}.");
+                $"{CapacityExceededError}: destination=TagEntities, staged={_tagEntityCount + 1}, capacity={_maxAttributeEntityCapacity}.");
         }
 
+        EnsureTagEntityCapacity(_tagEntityCount + 1);
         int index = _tagEntityCount++;
         _tagEntities[index] = entity;
-        _tagIndex.Add(entity, index);
+        _tagIndex!.Add(entity, index);
         _tagOriginalValues[index] = _world.Get<GameplayTagContainer>(entity);
         _tagValues[index] = _tagOriginalValues[index];
         _tagCountOriginalValues[index] = _world.Get<TagCountContainer>(entity);
@@ -1671,15 +1620,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             throw new InvalidOperationException(
                 $"GAS.EFFECT_TRANSACTION.ERR.ActiveEffectContainerInvalid: entity={entity.Id}.");
         }
-        if (_activeEffectCount >= _activeEffectEntities.Length)
+        if (_activeEffectCount >= _maxAttributeEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=ActiveEffectContainers, staged={_activeEffectCount + 1}, capacity={_activeEffectEntities.Length}.");
+                $"{CapacityExceededError}: destination=ActiveEffectContainers, staged={_activeEffectCount + 1}, capacity={_maxAttributeEntityCapacity}.");
         }
 
+        EnsureActiveEffectCapacity(_activeEffectCount + 1);
         int index = _activeEffectCount++;
         _activeEffectEntities[index] = entity;
-        _activeEffectIndex.Add(entity, index);
+        _activeEffectIndex!.Add(entity, index);
         _activeEffectOriginalValues[index] = _world.Get<ActiveEffectContainer>(entity);
         _activeEffectValues[index] = _activeEffectOriginalValues[index];
         return index;
@@ -1691,10 +1641,11 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         int index = FindIndex(_blackboardFloatIndex, entity);
         if (index >= 0) return index;
         ValidateBlackboardEntity<BlackboardFloatBuffer>(entity);
-        if (_blackboardFloatCount >= _blackboardFloatEntities.Length) throw StagingCapacityExceeded(nameof(BlackboardFloatBuffer));
+        if (_blackboardFloatCount >= _maxAttributeEntityCapacity) throw StagingCapacityExceeded(nameof(BlackboardFloatBuffer));
+        EnsureBlackboardFloatCapacity(_blackboardFloatCount + 1);
         index = _blackboardFloatCount++;
         _blackboardFloatEntities[index] = entity;
-        _blackboardFloatIndex.Add(entity, index);
+        _blackboardFloatIndex!.Add(entity, index);
         _blackboardFloatOriginalValues[index] = _world.Get<BlackboardFloatBuffer>(entity);
         _blackboardFloatValues[index] = _blackboardFloatOriginalValues[index];
         return index;
@@ -1706,10 +1657,11 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         int index = FindIndex(_blackboardIntIndex, entity);
         if (index >= 0) return index;
         ValidateBlackboardEntity<BlackboardIntBuffer>(entity);
-        if (_blackboardIntCount >= _blackboardIntEntities.Length) throw StagingCapacityExceeded(nameof(BlackboardIntBuffer));
+        if (_blackboardIntCount >= _maxAttributeEntityCapacity) throw StagingCapacityExceeded(nameof(BlackboardIntBuffer));
+        EnsureBlackboardIntCapacity(_blackboardIntCount + 1);
         index = _blackboardIntCount++;
         _blackboardIntEntities[index] = entity;
-        _blackboardIntIndex.Add(entity, index);
+        _blackboardIntIndex!.Add(entity, index);
         _blackboardIntOriginalValues[index] = _world.Get<BlackboardIntBuffer>(entity);
         _blackboardIntValues[index] = _blackboardIntOriginalValues[index];
         return index;
@@ -1721,10 +1673,11 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         int index = FindIndex(_blackboardEntityIndex, entity);
         if (index >= 0) return index;
         ValidateBlackboardEntity<BlackboardEntityBuffer>(entity);
-        if (_blackboardEntityCount >= _blackboardEntityEntities.Length) throw StagingCapacityExceeded(nameof(BlackboardEntityBuffer));
+        if (_blackboardEntityCount >= _maxAttributeEntityCapacity) throw StagingCapacityExceeded(nameof(BlackboardEntityBuffer));
+        EnsureBlackboardEntityCapacity(_blackboardEntityCount + 1);
         index = _blackboardEntityCount++;
         _blackboardEntityEntities[index] = entity;
-        _blackboardEntityIndex.Add(entity, index);
+        _blackboardEntityIndex!.Add(entity, index);
         _blackboardEntityOriginalValues[index] = _world.Get<BlackboardEntityBuffer>(entity);
         _blackboardEntityValues[index] = _blackboardEntityOriginalValues[index];
         return index;
@@ -2112,7 +2065,14 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
 
     private unsafe void ValidateListenerRegistrations()
     {
-        _listenerRegistrationCounts.Reset();
+        if (_listenerRegistrationCount == 0)
+        {
+            return;
+        }
+
+        TransactionEntityIndex registrationCounts = EnsureListenerRegistrationCountsCapacity(
+            Math.Min(_maxListenerEntityCapacity, checked(_listenerRegistrationCount * 2)));
+        registrationCounts.Reset();
         for (int registrationIndex = 0; registrationIndex < _listenerRegistrationCount; registrationIndex++)
         {
             ref ListenerRegistration registration = ref _listenerRegistrations[registrationIndex];
@@ -2121,8 +2081,8 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 Entity entity = registration.Setup.Scopes[setupIndex] == (byte)PhaseListenerScope.Target
                     ? registration.Context.Target
                     : registration.Context.Source;
-                _listenerRegistrationCounts.TryGet(entity, out int count);
-                _listenerRegistrationCounts.Set(entity, count + 1);
+                registrationCounts.TryGet(entity, out int count);
+                registrationCounts.Set(entity, count + 1);
             }
         }
 
@@ -2139,7 +2099,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                     throw new InvalidOperationException(
                         $"GAS.EFFECT_TRANSACTION.ERR.ListenerTargetInvalid: entity={entity.Id}.");
                 }
-                if (!_listenerRegistrationCounts.TryGet(entity, out int stagedCount))
+                if (!registrationCounts.TryGet(entity, out int stagedCount))
                 {
                     throw new InvalidOperationException("GAS.EFFECT_TRANSACTION.ERR.ListenerRegistrationIndexMissing");
                 }
@@ -2148,7 +2108,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                     continue;
                 }
 
-                _listenerRegistrationCounts.Set(entity, -1);
+                registrationCounts.Set(entity, -1);
                 int existingCount = _world.Has<EffectPhaseListenerBuffer>(entity)
                     ? _world.Get<EffectPhaseListenerBuffer>(entity).Count
                     : 0;
@@ -2163,6 +2123,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
 
     private void PrepareCommitState()
     {
+        EnsureStructuralCommands();
         for (int i = 0; i < _attributeCount; i++)
         {
             ulong changedMask = _attributeChangedMasks[i];
@@ -2332,11 +2293,12 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
 
     private void PrepareRelationValues()
     {
+        CommandBuffer structuralCommands = EnsureStructuralCommands();
         for (int i = 0; i < _relationParentCount; i++)
         {
             if (_relationParentShouldExist[i] && !_relationParentExisted[i])
             {
-                _structuralCommands.Add(_relationParentEntities[i], _relationParentValues[i]);
+                structuralCommands.Add(_relationParentEntities[i], _relationParentValues[i]);
             }
         }
         for (int i = 0; i < _relationChildCount; i++)
@@ -2346,26 +2308,26 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             {
                 if (_relationChildExisted[i])
                 {
-                    _structuralCommands.Remove<ChildOf>(subject);
+                    structuralCommands.Remove<ChildOf>(subject);
                 }
                 if (_relationAttachedOriginalExisted[i])
                 {
-                    _structuralCommands.Remove<Ludots.Core.Components.AttachedLocalPose>(subject);
+                    structuralCommands.Remove<Ludots.Core.Components.AttachedLocalPose>(subject);
                 }
                 continue;
             }
 
             if (!_relationChildExisted[i])
             {
-                _structuralCommands.Add(subject, _relationChildValues[i]);
+                structuralCommands.Add(subject, _relationChildValues[i]);
             }
             if (_relationAttachedStaged[i] && !_relationAttachedOriginalExisted[i])
             {
-                _structuralCommands.Add(subject, _relationAttachedValues[i]);
+                structuralCommands.Add(subject, _relationAttachedValues[i]);
             }
             if (_relationFacingWrite[i] && !_relationFacingOriginalExisted[i])
             {
-                _structuralCommands.Add(subject, _relationFacingValues[i]);
+                structuralCommands.Add(subject, _relationFacingValues[i]);
             }
             if (!_relationSnapPositions[i])
             {
@@ -2373,19 +2335,19 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             }
             if (!_relationWorldPositionExisted[i])
             {
-                _structuralCommands.Add(subject, _relationWorldPositionValues[i]);
+                structuralCommands.Add(subject, _relationWorldPositionValues[i]);
             }
             if (!_relationPreviousPositionExisted[i])
             {
-                _structuralCommands.Add(subject, _relationPreviousPositionValues[i]);
+                structuralCommands.Add(subject, _relationPreviousPositionValues[i]);
             }
         }
 
-        ApplyStagedNavMembership();
+        ApplyStagedNavMembership(structuralCommands);
     }
 
     /// <summary>挂接链唯一 mass nav 约定的提交落地：挂起摘三组件存快照，恢复回放 Agent 标记（旧 Index 不复用，绑定系统按已提交位姿重播种）。</summary>
-    private void ApplyStagedNavMembership()
+    private void ApplyStagedNavMembership(CommandBuffer structuralCommands)
     {
         for (int i = 0; i < _relationChildCount; i++)
         {
@@ -2398,28 +2360,28 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             Entity subject = _relationChildEntities[i];
             if (navOp == NavMembershipSuspend)
             {
-                _structuralCommands.Add(subject, new Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership
+                structuralCommands.Add(subject, new Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership
                 {
                     Agent = _relationNavAgentValues[i],
                 });
                 if (_world.Has<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex>(subject))
                 {
-                    _structuralCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex>(subject);
+                    structuralCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex>(subject);
                 }
 
                 if (_world.Has<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile>(subject))
                 {
-                    _structuralCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile>(subject);
+                    structuralCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile>(subject);
                 }
 
-                _structuralCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgent>(subject);
+                structuralCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgent>(subject);
             }
             else
             {
-                _structuralCommands.Add(
+                structuralCommands.Add(
                     subject,
                     _world.Get<Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership>(subject).Agent);
-                _structuralCommands.Remove<Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership>(subject);
+                structuralCommands.Remove<Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership>(subject);
             }
         }
     }
@@ -2445,15 +2407,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 int listenerEntityIndex = FindIndex(_listenerIndex, entity);
                 if (listenerEntityIndex < 0)
                 {
-                    if (_listenerEntityCount >= _listenerEntities.Length)
+                    if (_listenerEntityCount >= _maxListenerEntityCapacity)
                     {
                         throw new InvalidOperationException(
-                            $"{CapacityExceededError}: destination=ListenerEntities, staged={_listenerEntityCount + 1}, capacity={_listenerEntities.Length}.");
+                            $"{CapacityExceededError}: destination=ListenerEntities, staged={_listenerEntityCount + 1}, capacity={_maxListenerEntityCapacity}.");
                     }
 
+                    EnsureListenerEntityCapacity(_listenerEntityCount + 1);
                     listenerEntityIndex = _listenerEntityCount++;
                     _listenerEntities[listenerEntityIndex] = entity;
-                    _listenerIndex.Add(entity, listenerEntityIndex);
+                    _listenerIndex!.Add(entity, listenerEntityIndex);
                     bool existed = _world.Has<EffectPhaseListenerBuffer>(entity);
                     _listenerExisted[listenerEntityIndex] = existed;
                     _listenerOriginalValues[listenerEntityIndex] = existed
@@ -2482,7 +2445,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             if (!_listenerExisted[i])
             {
-                _structuralCommands.Add(_listenerEntities[i], _listenerValues[i]);
+                _structuralCommands!.Add(_listenerEntities[i], _listenerValues[i]);
             }
         }
     }
@@ -2494,15 +2457,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             return index;
         }
-        if (_listenerEntityCount >= _listenerEntities.Length)
+        if (_listenerEntityCount >= _maxListenerEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=ListenerEntities, staged={_listenerEntityCount + 1}, capacity={_listenerEntities.Length}.");
+                $"{CapacityExceededError}: destination=ListenerEntities, staged={_listenerEntityCount + 1}, capacity={_maxListenerEntityCapacity}.");
         }
 
+        EnsureListenerEntityCapacity(_listenerEntityCount + 1);
         index = _listenerEntityCount++;
         _listenerEntities[index] = entity;
-        _listenerIndex.Add(entity, index);
+        _listenerIndex!.Add(entity, index);
         _listenerExisted[index] = true;
         _listenerOriginalValues[index] = _world.Get<EffectPhaseListenerBuffer>(entity);
         _listenerValues[index] = _listenerOriginalValues[index];
@@ -2559,6 +2523,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
 
     private void RollbackWorldWrites()
     {
+        CommandBuffer rollbackCommands = EnsureStructuralRollbackCommands();
         for (int i = 0; i < _attributeCount; i++)
         {
             Entity entity = _attributeEntities[i];
@@ -2674,7 +2639,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                     }
                     else
                     {
-                        _structuralRollbackCommands.Add(subject, _relationChildOriginalValues[i]);
+                        rollbackCommands.Add(subject, _relationChildOriginalValues[i]);
                     }
                 }
                 if (_relationAttachedOriginalExisted[i])
@@ -2685,7 +2650,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                     }
                     else
                     {
-                        _structuralRollbackCommands.Add(subject, _relationAttachedOriginalValues[i]);
+                        rollbackCommands.Add(subject, _relationAttachedOriginalValues[i]);
                     }
                 }
             }
@@ -2716,7 +2681,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 }
             }
 
-            RestoreNavMembershipSnapshot(i, subject);
+            RestoreNavMembershipSnapshot(rollbackCommands, i, subject);
         }
 
         for (int i = 0; i < _attributeCount; i++)
@@ -2726,7 +2691,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 _world.IsAlive(_attributeEntities[i]) &&
                 _world.Has<GameplayAttributeChangedBits>(_attributeEntities[i]))
             {
-                _structuralRollbackCommands.Remove<GameplayAttributeChangedBits>(_attributeEntities[i]);
+                rollbackCommands.Remove<GameplayAttributeChangedBits>(_attributeEntities[i]);
             }
         }
         for (int i = 0; i < _aggregateDirtyCount; i++)
@@ -2742,7 +2707,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 _world.IsAlive(_listenerEntities[i]) &&
                 _world.Has<EffectPhaseListenerBuffer>(_listenerEntities[i]))
             {
-                _structuralRollbackCommands.Remove<EffectPhaseListenerBuffer>(_listenerEntities[i]);
+                rollbackCommands.Remove<EffectPhaseListenerBuffer>(_listenerEntities[i]);
             }
         }
         for (int i = 0; i < _relationParentCount; i++)
@@ -2752,7 +2717,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
                 _world.IsAlive(_relationParentEntities[i]) &&
                 _world.Has<ChildrenBuffer>(_relationParentEntities[i]))
             {
-                _structuralRollbackCommands.Remove<ChildrenBuffer>(_relationParentEntities[i]);
+                rollbackCommands.Remove<ChildrenBuffer>(_relationParentEntities[i]);
             }
         }
         for (int i = 0; i < _relationChildCount; i++)
@@ -2764,41 +2729,41 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             }
             if (!_relationChildExisted[i] && !_relationDetachRequested[i] && _world.Has<ChildOf>(subject))
             {
-                _structuralRollbackCommands.Remove<ChildOf>(subject);
+                rollbackCommands.Remove<ChildOf>(subject);
             }
             if (!_relationAttachedOriginalExisted[i] &&
                 !_relationDetachRequested[i] &&
                 _relationAttachedStaged[i] &&
                 _world.Has<Ludots.Core.Components.AttachedLocalPose>(subject))
             {
-                _structuralRollbackCommands.Remove<Ludots.Core.Components.AttachedLocalPose>(subject);
+                rollbackCommands.Remove<Ludots.Core.Components.AttachedLocalPose>(subject);
             }
             if (!_relationFacingOriginalExisted[i] &&
                 _relationFacingWrite[i] &&
                 _world.Has<FacingDirection>(subject))
             {
-                _structuralRollbackCommands.Remove<FacingDirection>(subject);
+                rollbackCommands.Remove<FacingDirection>(subject);
             }
             if (_relationSnapPositions[i] &&
                 !_relationWorldPositionExisted[i] &&
                 _world.Has<WorldPositionCm>(subject))
             {
-                _structuralRollbackCommands.Remove<WorldPositionCm>(subject);
+                rollbackCommands.Remove<WorldPositionCm>(subject);
             }
             if (_relationSnapPositions[i] &&
                 !_relationPreviousPositionExisted[i] &&
                 _world.Has<PreviousWorldPositionCm>(subject))
             {
-                _structuralRollbackCommands.Remove<PreviousWorldPositionCm>(subject);
+                rollbackCommands.Remove<PreviousWorldPositionCm>(subject);
             }
         }
-        if (_structuralRollbackCommands.Size > 0)
+        if (rollbackCommands.Size > 0)
         {
-            _structuralRollbackCommands.Playback(_world);
+            rollbackCommands.Playback(_world);
         }
     }
 
-    private void RestoreNavMembershipSnapshot(int index, Entity subject)
+    private void RestoreNavMembershipSnapshot(CommandBuffer rollbackCommands, int index, Entity subject)
     {
         if (_relationNavAgentOriginalExisted[index])
         {
@@ -2808,12 +2773,12 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             }
             else
             {
-                _structuralRollbackCommands.Add(subject, _relationNavAgentOriginalValues[index]);
+                rollbackCommands.Add(subject, _relationNavAgentOriginalValues[index]);
             }
         }
         else if (_world.Has<Ludots.Core.MassNavigation.Runtime.MassNavigationAgent>(subject))
         {
-            _structuralRollbackCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgent>(subject);
+            rollbackCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgent>(subject);
         }
 
         if (_relationNavAgentIndexOriginalExisted[index])
@@ -2824,12 +2789,12 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             }
             else
             {
-                _structuralRollbackCommands.Add(subject, _relationNavAgentIndexOriginalValues[index]);
+                rollbackCommands.Add(subject, _relationNavAgentIndexOriginalValues[index]);
             }
         }
         else if (_world.Has<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex>(subject))
         {
-            _structuralRollbackCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex>(subject);
+            rollbackCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentIndex>(subject);
         }
 
         if (_relationNavAgentProfileOriginalExisted[index])
@@ -2840,12 +2805,12 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             }
             else
             {
-                _structuralRollbackCommands.Add(subject, _relationNavAgentProfileOriginalValues[index]);
+                rollbackCommands.Add(subject, _relationNavAgentProfileOriginalValues[index]);
             }
         }
         else if (_world.Has<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile>(subject))
         {
-            _structuralRollbackCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile>(subject);
+            rollbackCommands.Remove<Ludots.Core.MassNavigation.Runtime.MassNavigationAgentProfile>(subject);
         }
 
         if (_relationSuspendedNavOriginalExisted[index])
@@ -2856,12 +2821,12 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
             }
             else
             {
-                _structuralRollbackCommands.Add(subject, _relationSuspendedNavOriginalValues[index]);
+                rollbackCommands.Add(subject, _relationSuspendedNavOriginalValues[index]);
             }
         }
         else if (_world.Has<Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership>(subject))
         {
-            _structuralRollbackCommands.Remove<Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership>(subject);
+            rollbackCommands.Remove<Ludots.Core.MassNavigation.Runtime.SuspendedNavMembership>(subject);
         }
     }
 
@@ -2872,15 +2837,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             return index;
         }
-        if (_relationParentCount >= _relationParentEntities.Length)
+        if (_relationParentCount >= _maxRelationParentCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=RelationParents, staged={_relationParentCount + 1}, capacity={_relationParentEntities.Length}.");
+                $"{CapacityExceededError}: destination=RelationParents, staged={_relationParentCount + 1}, capacity={_maxRelationParentCapacity}.");
         }
 
+        EnsureRelationParentCapacity(_relationParentCount + 1);
         index = _relationParentCount++;
         _relationParentEntities[index] = parent;
-        _relationParentIndex.Add(parent, index);
+        _relationParentIndex!.Add(parent, index);
         bool existed = _world.Has<ChildrenBuffer>(parent);
         _relationParentExisted[index] = existed;
         _relationParentShouldExist[index] = false;
@@ -2900,15 +2866,16 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         {
             return index;
         }
-        if (_relationChildCount >= _relationChildEntities.Length)
+        if (_relationChildCount >= _maxAttributeEntityCapacity)
         {
             throw new InvalidOperationException(
-                $"{CapacityExceededError}: destination=RelationChildren, staged={_relationChildCount + 1}, capacity={_relationChildEntities.Length}.");
+                $"{CapacityExceededError}: destination=RelationChildren, staged={_relationChildCount + 1}, capacity={_maxAttributeEntityCapacity}.");
         }
 
+        EnsureRelationChildCapacity(_relationChildCount + 1);
         index = _relationChildCount++;
         _relationChildEntities[index] = subject;
-        _relationChildIndex.Add(subject, index);
+        _relationChildIndex!.Add(subject, index);
         bool childOfExisted = _world.Has<ChildOf>(subject);
         _relationChildExisted[index] = childOfExisted;
         _relationChildOriginalValues[index] = childOfExisted
@@ -3142,7 +3109,7 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
         _listenerEntityCount = 0;
         _relationParentCount = 0;
         _relationChildCount = 0;
-        _relationshipLinks.Clear();
+        _relationshipLinks?.Clear();
         _gameplayEventBus = null;
         _worldCommitStarted = false;
         _externalCommitStarted = false;
@@ -3151,44 +3118,414 @@ public sealed class EffectPhaseSideEffectTransaction : IDisposable
 
     private void ResetAbortedStructuralCommands()
     {
-        if (_structuralCommands.Size == 0)
+        if (_structuralCommands is not { Size: > 0 })
         {
             return;
         }
 
         _structuralCommands.Dispose();
-        _structuralCommands = new CommandBuffer(_structuralCommandCapacity);
+        _structuralCommands = null;
     }
 
     public void Dispose()
     {
-        _structuralCommands.Dispose();
-        _structuralRollbackCommands.Dispose();
+        _structuralCommands?.Dispose();
+        _structuralCommands = null;
+        _structuralRollbackCommands?.Dispose();
+        _structuralRollbackCommands = null;
     }
 
-    private static int FindIndex(TransactionEntityIndex index, Entity entity)
+    private static int FindIndex(TransactionEntityIndex? index, Entity entity)
     {
-        return index.TryGet(entity, out int row) ? row : -1;
+        return index != null && index.TryGet(entity, out int row) ? row : -1;
     }
 
     private void ClearIndexes()
     {
-        _attributeIndex.Reset();
-        _dirtyIndex.Reset();
-        _gameplayEffectIndex.Reset();
-        _tagIndex.Reset();
-        _activeEffectIndex.Reset();
-        _destroyedEffectIndex.Reset();
-        _blackboardFloatIndex.Reset();
-        _blackboardIntIndex.Reset();
-        _blackboardEntityIndex.Reset();
-        _cancelledEffectIndex.Reset();
-        _aggregateDirtyIndex.Reset();
-        _listenerIndex.Reset();
-        _relationParentIndex.Reset();
-        _relationChildIndex.Reset();
-        _listenerRemovalIndex.Reset();
-        _listenerRegistrationCounts.Reset();
+        _attributeIndex?.Reset();
+        _dirtyIndex?.Reset();
+        _gameplayEffectIndex?.Reset();
+        _tagIndex?.Reset();
+        _activeEffectIndex?.Reset();
+        _destroyedEffectIndex?.Reset();
+        _blackboardFloatIndex?.Reset();
+        _blackboardIntIndex?.Reset();
+        _blackboardEntityIndex?.Reset();
+        _cancelledEffectIndex?.Reset();
+        _aggregateDirtyIndex?.Reset();
+        _listenerIndex?.Reset();
+        _relationParentIndex?.Reset();
+        _relationChildIndex?.Reset();
+        _listenerRemovalIndex?.Reset();
+        _listenerRegistrationCounts?.Reset();
+    }
+
+    private static int ComputeNextCapacity(int currentCapacity, int required, int maxCapacity)
+    {
+        int next = currentCapacity > 0 ? currentCapacity : Math.Min(InitialLaneCapacity, maxCapacity);
+        while (next < required && next < maxCapacity)
+        {
+            long doubled = (long)next * 2;
+            next = doubled >= maxCapacity ? maxCapacity : (int)doubled;
+        }
+
+        return next;
+    }
+
+    private static TransactionEntityIndex RebuildEntityIndex(Entity[] entities, int count, int capacity)
+    {
+        var index = new TransactionEntityIndex(capacity);
+        for (int i = 0; i < count; i++)
+        {
+            index.Add(entities[i], i);
+        }
+
+        return index;
+    }
+
+    private CommandBuffer EnsureStructuralCommands()
+    {
+        return _structuralCommands ??= new CommandBuffer(_structuralCommandCapacity);
+    }
+
+    private CommandBuffer EnsureStructuralRollbackCommands()
+    {
+        return _structuralRollbackCommands ??= new CommandBuffer(_structuralCommandCapacity);
+    }
+
+    private RelationshipLinkSideEffectJournal EnsureRelationshipLinks()
+    {
+        return _relationshipLinks ??= new RelationshipLinkSideEffectJournal(_maxAttributeEntityCapacity);
+    }
+
+    private void EnsureAttributeCapacity(int required)
+    {
+        if (required <= _attributeEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_attributeEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _attributeEntities, next);
+        Array.Resize(ref _attributeOriginalValues, next);
+        Array.Resize(ref _attributeValues, next);
+        Array.Resize(ref _attributeChangedMasks, next);
+        Array.Resize(ref _attributeChangedOriginalValues, next);
+        Array.Resize(ref _highOriginalBase, next);
+        Array.Resize(ref _highOriginalCap, next);
+        Array.Resize(ref _highOriginalCurrent, next);
+        Array.Resize(ref _highStagedCurrent, next);
+        Array.Resize(ref _attributeChangedValues, next);
+        Array.Resize(ref _attributeChangedExisted, next);
+        _attributeIndex = RebuildEntityIndex(_attributeEntities, _attributeCount, next);
+    }
+
+    private void EnsureDirtyEntityCapacity(int required)
+    {
+        if (required <= _dirtyEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_dirtyEntities.Length, required, _maxDirtyEntityCapacity);
+        Array.Resize(ref _dirtyEntities, next);
+        Array.Resize(ref _dirtyOriginalValues, next);
+        _dirtyIndex = RebuildEntityIndex(_dirtyEntities, _dirtyEntityCount, next);
+    }
+
+    private void EnsureEffectRequestCapacity(int required)
+    {
+        if (required <= _stagedEffectRequests.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_stagedEffectRequests.Length, required, _maxEffectRequestCapacity);
+        Array.Resize(ref _stagedEffectRequests, next);
+    }
+
+    private void EnsureSpawnRequestCapacity(int required)
+    {
+        if (required <= _stagedSpawnRequests.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_stagedSpawnRequests.Length, required, _maxSpawnRequestCapacity);
+        Array.Resize(ref _stagedSpawnRequests, next);
+    }
+
+    private void EnsurePresentationEventCapacity(int required)
+    {
+        if (required <= _stagedPresentationEvents.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_stagedPresentationEvents.Length, required, _maxPresentationEventCapacity);
+        Array.Resize(ref _stagedPresentationEvents, next);
+    }
+
+    private void EnsureGameplayEventCapacity(int required)
+    {
+        if (required <= _stagedGameplayEvents.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_stagedGameplayEvents.Length, required, _maxGameplayEventCapacity);
+        Array.Resize(ref _stagedGameplayEvents, next);
+    }
+
+    private void EnsureGameplayEffectCapacity(int required)
+    {
+        if (required <= _gameplayEffectEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_gameplayEffectEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _gameplayEffectEntities, next);
+        Array.Resize(ref _gameplayEffectOriginalValues, next);
+        Array.Resize(ref _gameplayEffectValues, next);
+        _gameplayEffectIndex = RebuildEntityIndex(_gameplayEffectEntities, _gameplayEffectCount, next);
+    }
+
+    private void EnsureTagEntityCapacity(int required)
+    {
+        if (required <= _tagEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_tagEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _tagEntities, next);
+        Array.Resize(ref _tagOriginalValues, next);
+        Array.Resize(ref _tagValues, next);
+        Array.Resize(ref _tagCountOriginalValues, next);
+        Array.Resize(ref _tagCountValues, next);
+        Array.Resize(ref _tagDirtyOriginalValues, next);
+        Array.Resize(ref _tagDirtyValues, next);
+        _tagIndex = RebuildEntityIndex(_tagEntities, _tagEntityCount, next);
+    }
+
+    private void EnsureActiveEffectCapacity(int required)
+    {
+        if (required <= _activeEffectEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_activeEffectEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _activeEffectEntities, next);
+        Array.Resize(ref _activeEffectOriginalValues, next);
+        Array.Resize(ref _activeEffectValues, next);
+        _activeEffectIndex = RebuildEntityIndex(_activeEffectEntities, _activeEffectCount, next);
+    }
+
+    private void EnsureDestroyedEffectCapacity(int required)
+    {
+        if (required <= _destroyedEffects.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_destroyedEffects.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _destroyedEffects, next);
+        _destroyedEffectIndex = RebuildEntityIndex(_destroyedEffects, _destroyedEffectCount, next);
+    }
+
+    private void EnsureBlackboardFloatCapacity(int required)
+    {
+        if (required <= _blackboardFloatEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_blackboardFloatEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _blackboardFloatEntities, next);
+        Array.Resize(ref _blackboardFloatOriginalValues, next);
+        Array.Resize(ref _blackboardFloatValues, next);
+        _blackboardFloatIndex = RebuildEntityIndex(_blackboardFloatEntities, _blackboardFloatCount, next);
+    }
+
+    private void EnsureBlackboardIntCapacity(int required)
+    {
+        if (required <= _blackboardIntEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_blackboardIntEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _blackboardIntEntities, next);
+        Array.Resize(ref _blackboardIntOriginalValues, next);
+        Array.Resize(ref _blackboardIntValues, next);
+        _blackboardIntIndex = RebuildEntityIndex(_blackboardIntEntities, _blackboardIntCount, next);
+    }
+
+    private void EnsureBlackboardEntityCapacity(int required)
+    {
+        if (required <= _blackboardEntityEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_blackboardEntityEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _blackboardEntityEntities, next);
+        Array.Resize(ref _blackboardEntityOriginalValues, next);
+        Array.Resize(ref _blackboardEntityValues, next);
+        _blackboardEntityIndex = RebuildEntityIndex(_blackboardEntityEntities, _blackboardEntityCount, next);
+    }
+
+    private void EnsureCancelledEffectCapacity(int required)
+    {
+        if (required <= _cancelledEffects.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_cancelledEffects.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _cancelledEffects, next);
+        Array.Resize(ref _cancelledEffectOriginalValues, next);
+        _cancelledEffectIndex = RebuildEntityIndex(_cancelledEffects, _cancelledEffectCount, next);
+    }
+
+    private void EnsureAggregateDirtyCapacity(int required)
+    {
+        if (required <= _aggregateDirtyEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_aggregateDirtyEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _aggregateDirtyEntities, next);
+        Array.Resize(ref _aggregateDirtyExisted, next);
+        _aggregateDirtyIndex = RebuildEntityIndex(_aggregateDirtyEntities, _aggregateDirtyCount, next);
+    }
+
+    private void EnsureListenerRegistrationCapacity(int required)
+    {
+        if (required <= _listenerRegistrations.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_listenerRegistrations.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _listenerRegistrations, next);
+    }
+
+    private void EnsureListenerRemovalCapacity(int required)
+    {
+        if (required <= _listenerRemovals.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_listenerRemovals.Length, required, _maxListenerEntityCapacity);
+        Array.Resize(ref _listenerRemovals, next);
+        var index = new TransactionEntityOwnerIndex(next);
+        for (int i = 0; i < _listenerRemovalCount; i++)
+        {
+            index.Add(_listenerRemovals[i].Entity, _listenerRemovals[i].OwnerEffectId, i);
+        }
+
+        _listenerRemovalIndex = index;
+    }
+
+    private void EnsureListenerEntityCapacity(int required)
+    {
+        if (required <= _listenerEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_listenerEntities.Length, required, _maxListenerEntityCapacity);
+        Array.Resize(ref _listenerEntities, next);
+        Array.Resize(ref _listenerOriginalValues, next);
+        Array.Resize(ref _listenerValues, next);
+        Array.Resize(ref _listenerExisted, next);
+        _listenerIndex = RebuildEntityIndex(_listenerEntities, _listenerEntityCount, next);
+    }
+
+    private TransactionEntityIndex EnsureListenerRegistrationCountsCapacity(int required)
+    {
+        if (required <= _listenerRegistrationCountsCapacity && _listenerRegistrationCounts != null)
+        {
+            return _listenerRegistrationCounts;
+        }
+
+        int next = ComputeNextCapacity(_listenerRegistrationCountsCapacity, required, _maxListenerEntityCapacity);
+        _listenerRegistrationCounts = new TransactionEntityIndex(next);
+        _listenerRegistrationCountsCapacity = next;
+        return _listenerRegistrationCounts;
+    }
+
+    private void EnsureRelationParentCapacity(int required)
+    {
+        if (required <= _relationParentEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_relationParentEntities.Length, required, _maxRelationParentCapacity);
+        Array.Resize(ref _relationParentEntities, next);
+        Array.Resize(ref _relationParentOriginalValues, next);
+        Array.Resize(ref _relationParentValues, next);
+        Array.Resize(ref _relationParentExisted, next);
+        Array.Resize(ref _relationParentShouldExist, next);
+        Array.Resize(ref _relationParentRingTotal, next);
+        Array.Resize(ref _relationParentRingSlotsTaken, next);
+        _relationParentIndex = RebuildEntityIndex(_relationParentEntities, _relationParentCount, next);
+    }
+
+    private void EnsureRelationChildCapacity(int required)
+    {
+        if (required <= _relationChildEntities.Length)
+        {
+            return;
+        }
+
+        int next = ComputeNextCapacity(_relationChildEntities.Length, required, _maxAttributeEntityCapacity);
+        Array.Resize(ref _relationChildEntities, next);
+        Array.Resize(ref _relationChildOriginalValues, next);
+        Array.Resize(ref _relationChildValues, next);
+        Array.Resize(ref _relationChildExisted, next);
+        Array.Resize(ref _relationSnapPositions, next);
+        Array.Resize(ref _relationWorldPositionOriginalValues, next);
+        Array.Resize(ref _relationWorldPositionValues, next);
+        Array.Resize(ref _relationWorldPositionExisted, next);
+        Array.Resize(ref _relationPreviousPositionOriginalValues, next);
+        Array.Resize(ref _relationPreviousPositionValues, next);
+        Array.Resize(ref _relationPreviousPositionExisted, next);
+        Array.Resize(ref _relationSnapSourceEntities, next);
+        Array.Resize(ref _relationSnapSourceWorldPositionOriginalValues, next);
+        Array.Resize(ref _relationSnapSourceWorldPositionExisted, next);
+        Array.Resize(ref _relationSnapSourcePreviousPositionOriginalValues, next);
+        Array.Resize(ref _relationSnapSourcePreviousPositionExisted, next);
+        Array.Resize(ref _relationAttachedOriginalValues, next);
+        Array.Resize(ref _relationAttachedValues, next);
+        Array.Resize(ref _relationAttachedOriginalExisted, next);
+        Array.Resize(ref _relationAttachedStaged, next);
+        Array.Resize(ref _relationDetachRequested, next);
+        Array.Resize(ref _relationDetachPlacement, next);
+        Array.Resize(ref _relationDetachRadiusCm, next);
+        Array.Resize(ref _relationFacingWrite, next);
+        Array.Resize(ref _relationFacingValues, next);
+        Array.Resize(ref _relationFacingOriginalExisted, next);
+        Array.Resize(ref _relationFacingOriginalValues, next);
+        Array.Resize(ref _relationAuthorityPendingAttached, next);
+        Array.Resize(ref _relationAuthorityPendingHandback, next);
+        Array.Resize(ref _relationNavMembershipOps, next);
+        Array.Resize(ref _relationNavAgentValues, next);
+        Array.Resize(ref _relationNavAgentOriginalExisted, next);
+        Array.Resize(ref _relationNavAgentOriginalValues, next);
+        Array.Resize(ref _relationNavAgentIndexOriginalExisted, next);
+        Array.Resize(ref _relationNavAgentIndexOriginalValues, next);
+        Array.Resize(ref _relationNavAgentProfileOriginalExisted, next);
+        Array.Resize(ref _relationNavAgentProfileOriginalValues, next);
+        Array.Resize(ref _relationSuspendedNavOriginalExisted, next);
+        Array.Resize(ref _relationSuspendedNavOriginalValues, next);
+        _relationChildIndex = RebuildEntityIndex(_relationChildEntities, _relationChildCount, next);
     }
 
     private struct ListenerRegistration

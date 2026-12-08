@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -58,9 +59,9 @@ public class PresentationRefocusTests
         engine.UnloadMap("crowd_simulation_s1337");
         Assert.That(registry.Projectors, Has.Count.EqualTo(1));
         Assert.That(slot.Current, Is.Null);
-        Assert.That(engine.CountSystemsOfType(SystemGroup.PostMovement, typeof(S3PathInputSystem)), Is.EqualTo(0));
-        Assert.That(engine.CountSystemsOfType(SystemGroup.PostMovement, typeof(S3PathDemoSimulationSystem)), Is.EqualTo(0));
-        Assert.That(engine.CountPresentationSystemsOfType(typeof(S3PathDemoPresentationSystem)), Is.EqualTo(0));
+        Assert.That(engine.CountSystemsOfType(SystemGroup.PostMovement, typeof(CrowdPathInspectorInputSystem)), Is.EqualTo(0));
+        Assert.That(engine.CountSystemsOfType(SystemGroup.PostMovement, typeof(CrowdPathInspectorSimulationSystem)), Is.EqualTo(0));
+        Assert.That(engine.CountPresentationSystemsOfType(typeof(CrowdPathInspectorPresentationSystem)), Is.EqualTo(0));
 
         engine.LoadMap("crowd_simulation_s1337");
         AssertInstalledOnce(engine, registry, slot);
@@ -79,9 +80,9 @@ public class PresentationRefocusTests
     {
         Assert.That(registry.Projectors, Has.Count.EqualTo(1));
         Assert.That(registry.Projectors[0], Is.SameAs(slot));
-        Assert.That(engine.CountSystemsOfType(SystemGroup.PostMovement, typeof(S3PathInputSystem)), Is.EqualTo(1));
-        Assert.That(engine.CountSystemsOfType(SystemGroup.PostMovement, typeof(S3PathDemoSimulationSystem)), Is.EqualTo(1));
-        Assert.That(engine.CountPresentationSystemsOfType(typeof(S3PathDemoPresentationSystem)), Is.EqualTo(1));
+        Assert.That(engine.CountSystemsOfType(SystemGroup.PostMovement, typeof(CrowdPathInspectorInputSystem)), Is.EqualTo(1));
+        Assert.That(engine.CountSystemsOfType(SystemGroup.PostMovement, typeof(CrowdPathInspectorSimulationSystem)), Is.EqualTo(1));
+        Assert.That(engine.CountPresentationSystemsOfType(typeof(CrowdPathInspectorPresentationSystem)), Is.EqualTo(1));
     }
 
     private sealed class StubViewController : Ludots.Core.Presentation.Camera.IViewController

@@ -309,6 +309,7 @@ namespace Ludots.Core.Gameplay.GAS.Systems
         {
             _proposal.Dispose();
             _application.Dispose();
+            _lifetime.Dispose();
             base.Dispose();
         }
 

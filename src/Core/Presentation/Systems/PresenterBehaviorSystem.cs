@@ -5,6 +5,8 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using Arch.Buffer;
 using Arch.Core;
+using Arch.Core.Extensions.Dangerous;
+using Arch.LowLevel.Jagged;
 using Arch.System;
 using Ludots.Core.Client;
 using Ludots.Core.Diagnostics;
@@ -25,6 +27,7 @@ using Ludots.Core.Presentation.Terrain;
 using Ludots.Core.Presentation.Utils;
 using Ludots.Core.Gameplay.Teams;
 using Ludots.Platform.Abstractions;
+using Schedulers;
 
 namespace Ludots.Core.Presentation.Systems
 {
@@ -119,6 +122,10 @@ namespace Ludots.Core.Presentation.Systems
         private readonly HashSet<int> _warnedBoneAttachmentProviderMissing = new();
         private readonly HashSet<int> _warnedBoneAttachmentInvalidBone = new();
         private readonly HashSet<int> _warnedBoneAttachmentResolveFailed = new();
+        private Chunk[] _tickDrivenChunks = Array.Empty<Chunk>();
+        private byte[] _tickDrivenChunkSkipped = Array.Empty<byte>();
+        private GroundingSkipCheckJob[] _groundingSkipJobs = Array.Empty<GroundingSkipCheckJob>();
+        private JobHandle[] _groundingSkipHandles = Array.Empty<JobHandle>();
 
         private struct SoundTrackingState
         {
@@ -684,9 +691,41 @@ namespace Ludots.Core.Presentation.Systems
 
         private int ProcessTickDrivenPresenters(float tickDt)
         {
-            int processed = 0;
+            const int InitialChunkCapacity = 128;
+            int chunkCount = 0;
             foreach (ref var chunk in World.Query(in _tickDrivenQuery))
             {
+                if (chunkCount >= _tickDrivenChunks.Length)
+                {
+                    int next = Math.Max(InitialChunkCapacity, _tickDrivenChunks.Length * 2);
+                    Array.Resize(ref _tickDrivenChunks, next);
+                    Array.Resize(ref _tickDrivenChunkSkipped, next);
+                }
+                _tickDrivenChunks[chunkCount++] = chunk;
+            }
+
+            if (chunkCount == 0)
+            {
+                return 0;
+            }
+
+            bool usedParallelSkip = false;
+            if (chunkCount >= 8 && World.SharedJobScheduler is { IsMainThread: true } scheduler)
+            {
+                usedParallelSkip = true;
+                RunParallelGroundingSkipCheck(scheduler, chunkCount);
+            }
+
+            int processed = 0;
+            for (int ci = 0; ci < chunkCount; ci++)
+            {
+                ref var chunk = ref _tickDrivenChunks[ci];
+                if (usedParallelSkip && _tickDrivenChunkSkipped[ci] != 0)
+                {
+                    processed += chunk.Count;
+                    continue;
+                }
+
                 Span<PresenterState> states = chunk.GetSpan<PresenterState>();
                 Span<PresenterWorldPosition> positions = chunk.GetSpan<PresenterWorldPosition>();
                 Span<PresenterWorldPlanePosition> planePositions = chunk.GetSpan<PresenterWorldPlanePosition>();
@@ -826,6 +865,172 @@ namespace Ludots.Core.Presentation.Systems
             }
 
             return processed;
+        }
+
+        private void RunParallelGroundingSkipCheck(JobScheduler scheduler, int chunkCount)
+        {
+            int workers = Math.Min(Math.Clamp(Environment.ProcessorCount / 2, 2, 8), chunkCount);
+            if (_groundingSkipJobs.Length < workers)
+            {
+                var jobs = new GroundingSkipCheckJob[workers];
+                for (int i = 0; i < _groundingSkipJobs.Length; i++) jobs[i] = _groundingSkipJobs[i];
+                for (int i = _groundingSkipJobs.Length; i < workers; i++) jobs[i] = new GroundingSkipCheckJob();
+                _groundingSkipJobs = jobs;
+                _groundingSkipHandles = new JobHandle[workers];
+            }
+
+            JaggedArray<EntityData> entityData = World.GetEntityDataArray();
+            int entityDataCapacity = entityData.Capacity;
+            int baseLen = chunkCount / workers;
+            int rem = chunkCount % workers;
+            int start = 0;
+            for (int w = 0; w < workers; w++)
+            {
+                int len = baseLen + (w < rem ? 1 : 0);
+                var job = _groundingSkipJobs[w];
+                job.System = this;
+                job.Chunks = _tickDrivenChunks;
+                job.Skipped = _tickDrivenChunkSkipped;
+                job.StartChunk = start;
+                job.EndChunk = start + len;
+                job.EntityData = entityData;
+                job.EntityDataCapacity = entityDataCapacity;
+                _groundingSkipHandles[w] = scheduler.Schedule(job);
+                start += len;
+            }
+
+            scheduler.Flush();
+            for (int w = 0; w < workers; w++)
+            {
+                _groundingSkipHandles[w].Complete();
+            }
+        }
+
+        private sealed class GroundingSkipCheckJob : IJob
+        {
+            public PresenterBehaviorSystem System = null!;
+            public Chunk[] Chunks = Array.Empty<Chunk>();
+            public byte[] Skipped = Array.Empty<byte>();
+            public int StartChunk;
+            public int EndChunk;
+            public JaggedArray<EntityData> EntityData = null!;
+            public int EntityDataCapacity;
+
+            public void Execute()
+            {
+                PresenterDefinitionRegistry definitions = System._definitions;
+                JaggedArray<EntityData> entityData = EntityData;
+                int entityDataCapacity = EntityDataCapacity;
+                Archetype? cachedOwnerArchetype = null;
+                bool cachedOwnerHasSampleState = false;
+                int cachedOwnerChunkIndex = -1;
+                ContinuousHeightmapSampleState[]? cachedSampleStates = null;
+
+                for (int ci = StartChunk; ci < EndChunk; ci++)
+                {
+                    ref Chunk chunk = ref Chunks[ci];
+                    Span<PresenterState> states = chunk.GetSpan<PresenterState>();
+                    if (!TryResolveSingleDefinitionChunk(states, chunk.Count, out int chunkDefId) ||
+                        chunk.Has<PresenterInstanceBehaviors>() ||
+                        !definitions.TryGet(chunkDefId, out PresenterDefinition chunkDefinition) ||
+                        !chunkDefinition.HasEveryFrameGroundingWork ||
+                        !chunkDefinition.TickBehaviorsAreGroundingOnly ||
+                        chunkDefinition.HasOwnerFacingBindingWork ||
+                        chunkDefinition.HasGraphParamBindingWork ||
+                        chunkDefinition.HasLiveParamBindingWork ||
+                        chunkDefinition.HasOwnerInteractionContextBindingWork ||
+                        !chunk.Has<PresenterTransformSource>())
+                    {
+                        Skipped[ci] = 0;
+                        continue;
+                    }
+
+                    int[] behaviorIndices = chunkDefinition.TickBehaviorIndices;
+                    if (behaviorIndices.Length == 0)
+                    {
+                        Skipped[ci] = 0;
+                        continue;
+                    }
+
+                    BehaviorSlot[] behaviors = chunkDefinition.Behaviors;
+                    Span<PresenterTransformSource> transformSources = chunk.GetSpan<PresenterTransformSource>();
+                    bool sawGrounding = false;
+                    bool canSkip = true;
+                    int count = chunk.Count;
+                    for (int bi = 0; bi < behaviorIndices.Length && canSkip; bi++)
+                    {
+                        ref readonly BehaviorSlot slot = ref behaviors[behaviorIndices[bi]];
+                        if (slot.Kind != BehaviorKind.Grounding || slot.Grounding.Mode == GroundingMode.None)
+                        {
+                            continue;
+                        }
+
+                        sawGrounding = true;
+                        if (!CanSkipOwnerBackedSnapToGroundBehavior(in slot.Grounding))
+                        {
+                            canSkip = false;
+                            break;
+                        }
+
+                        for (int index = 0; index < count; index++)
+                        {
+                            if (!IsBehaviorActive(states[index].BehaviorActiveMask, slot.SlotIndex))
+                            {
+                                continue;
+                            }
+
+                            if (!CanSkipOwnerBackedSnapToGroundPresenter(in states[index], transformSources[index].Value))
+                            {
+                                canSkip = false;
+                                break;
+                            }
+
+                            Entity owner = states[index].OwnerEntity;
+                            if ((uint)owner.Id >= (uint)entityDataCapacity)
+                            {
+                                canSkip = false;
+                                break;
+                            }
+
+                            ref readonly EntityData ownerData = ref entityData[owner.Id];
+                            Archetype? ownerArchetype = ownerData.Archetype;
+                            if (ownerArchetype == null || ownerData.Version != owner.Version)
+                            {
+                                canSkip = false;
+                                break;
+                            }
+
+                            if (!ReferenceEquals(ownerArchetype, cachedOwnerArchetype))
+                            {
+                                cachedOwnerArchetype = ownerArchetype;
+                                cachedOwnerChunkIndex = -1;
+                                cachedOwnerHasSampleState = ownerArchetype.Has<ContinuousHeightmapSampleState>();
+                            }
+
+                            if (!cachedOwnerHasSampleState)
+                            {
+                                canSkip = false;
+                                break;
+                            }
+
+                            int ownerChunkIndex = ownerData.Slot.ChunkIndex;
+                            if (ownerChunkIndex != cachedOwnerChunkIndex)
+                            {
+                                cachedOwnerChunkIndex = ownerChunkIndex;
+                                cachedSampleStates = ownerArchetype.GetChunk(ownerChunkIndex).GetArray<ContinuousHeightmapSampleState>();
+                            }
+
+                            if (cachedSampleStates![ownerData.Slot.Index].Sampled == 0)
+                            {
+                                canSkip = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    Skipped[ci] = (byte)(canSkip && sawGrounding ? 1 : 0);
+                }
+            }
         }
 
         private void ProcessDirtyMaterialPresenters()
@@ -2390,6 +2595,12 @@ namespace Ludots.Core.Presentation.Systems
             }
 
             Span<PresenterTransformSource> transformSources = chunk.GetSpan<PresenterTransformSource>();
+            JaggedArray<EntityData> entityData = World.GetEntityDataArray();
+            int entityDataCapacity = entityData.Capacity;
+            Archetype? cachedOwnerArchetype = null;
+            bool cachedOwnerHasSampleState = false;
+            int cachedOwnerChunkIndex = -1;
+            ContinuousHeightmapSampleState[]? cachedSampleStates = null;
             bool sawGrounding = false;
             for (int i = 0; i < behaviorIndices.Length; i++)
             {
@@ -2412,8 +2623,44 @@ namespace Ludots.Core.Presentation.Systems
                         continue;
                     }
 
-                    if (!CanSkipOwnerBackedSnapToGroundPresenter(in states[index], transformSources[index].Value) ||
-                        !OwnerHasResolvedContinuousHeightSample(states[index].OwnerEntity))
+                    if (!CanSkipOwnerBackedSnapToGroundPresenter(in states[index], transformSources[index].Value))
+                    {
+                        return false;
+                    }
+
+                    Entity owner = states[index].OwnerEntity;
+                    if ((uint)owner.Id >= (uint)entityDataCapacity)
+                    {
+                        return false;
+                    }
+
+                    ref readonly EntityData ownerData = ref entityData[owner.Id];
+                    Archetype? ownerArchetype = ownerData.Archetype;
+                    if (ownerArchetype == null || ownerData.Version != owner.Version)
+                    {
+                        return false;
+                    }
+
+                    if (!ReferenceEquals(ownerArchetype, cachedOwnerArchetype))
+                    {
+                        cachedOwnerArchetype = ownerArchetype;
+                        cachedOwnerChunkIndex = -1;
+                        cachedOwnerHasSampleState = ownerArchetype.Has<ContinuousHeightmapSampleState>();
+                    }
+
+                    if (!cachedOwnerHasSampleState)
+                    {
+                        return false;
+                    }
+
+                    int ownerChunkIndex = ownerData.Slot.ChunkIndex;
+                    if (ownerChunkIndex != cachedOwnerChunkIndex)
+                    {
+                        cachedOwnerChunkIndex = ownerChunkIndex;
+                        cachedSampleStates = ownerArchetype.GetChunk(ownerChunkIndex).GetArray<ContinuousHeightmapSampleState>();
+                    }
+
+                    if (cachedSampleStates![ownerData.Slot.Index].Sampled == 0)
                     {
                         return false;
                     }

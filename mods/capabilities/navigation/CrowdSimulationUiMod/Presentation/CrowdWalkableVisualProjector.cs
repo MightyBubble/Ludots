@@ -5,11 +5,13 @@ using Ludots.Core.Mathematics;
 using Ludots.Core.Presentation.Fields;
 using Ludots.Core.Presentation.Rendering;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
-/// 可走区域层 → 全场视觉缓冲的投影器(S2 视图的场叠加版):
-/// 不可走 = 红罩,上层 = 棕,入口 portal = 黄;配色即 S2 校验图的语义。
+/// 可走区域层 → 全场视觉缓冲的投影器(导航表面可走性场叠加):
+/// 不可走 = 红罩,上层 = 棕,入口 portal = 黄;配色对应导航表面语义。
 /// 值是 Vector4 直接 RGBA(渲染端不再映射,见 Walkable 场契约)。
 /// </summary>
 public sealed class CrowdWalkableVisualProjector : IGlobalFieldVisualProjector
@@ -54,7 +56,7 @@ public sealed class CrowdWalkableVisualProjector : IGlobalFieldVisualProjector
         var descriptor = new GlobalFieldVisualDescriptor(
             new GlobalFieldVisualId(GlobalFieldVisualKind.Walkable, scopeKeyId: 1, layerKeyId: 0, surfaceKeyId: 0),
             _source.NavCellSizeCm,
-            new Platform.Abstractions.WorldCmInt2(0, 0),
+            new Ludots.Platform.Abstractions.WorldCmInt2(0, 0),
             new IntRect(0, 0, navCellsPerSide, navCellsPerSide),
             GlobalFieldVisualValueKind.Vector4);
         buffer.Upsert(in descriptor, _cells.AsSpan(0, count), _dirty);

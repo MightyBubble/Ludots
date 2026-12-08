@@ -234,6 +234,51 @@ namespace Ludots.Tests.GAS
                 world.Dispose();
             }
         }
+
+        [Test]
+        public void MultiCellRemovePrimaryAndMoveIntoOccupiedCell_PreservesExactCellUniqueness()
+        {
+            var world = World.Create();
+            try
+            {
+                var partition = new ChunkedGridSpatialPartitionWorld(chunkSizeCells: 64);
+                Entity alpha = world.Create();
+                Entity beta = world.Create();
+
+                partition.Add(alpha, cellX: 1, cellY: 1);
+                partition.Add(alpha, cellX: 2, cellY: 1);
+                partition.Remove(alpha, cellX: 1, cellY: 1);
+                partition.Add(alpha, cellX: 2, cellY: 1);
+
+                Span<Entity> hits = stackalloc Entity[8];
+                var cellTwoRect = new IntRect(2, 1, 0, 0);
+                int countAfterReadd = partition.Query(in cellTwoRect, hits, out int droppedAfterReadd);
+                That(countAfterReadd, Is.EqualTo(1));
+                That(droppedAfterReadd, Is.Zero);
+                That(hits[0], Is.EqualTo(alpha));
+
+                partition.Add(alpha, cellX: 3, cellY: 1);
+                partition.Move(alpha, oldCellX: 2, oldCellY: 1, newCellX: 3, newCellY: 1);
+                var cellThreeRect = new IntRect(3, 1, 0, 0);
+                int countAfterMove = partition.Query(in cellThreeRect, hits, out int droppedAfterMove);
+                That(countAfterMove, Is.EqualTo(1));
+                That(droppedAfterMove, Is.Zero);
+                That(hits[0], Is.EqualTo(alpha));
+
+                partition.Add(beta, cellX: 4, cellY: 1);
+                partition.Move(alpha, oldCellX: 3, oldCellY: 1, newCellX: 4, newCellY: 1);
+                var cellFourRect = new IntRect(4, 1, 0, 0);
+                Span<Entity> singleHit = stackalloc Entity[1];
+                int singleCount = partition.Query(in cellFourRect, singleHit, out int singleDropped);
+                That(singleCount, Is.EqualTo(1));
+                That(singleDropped, Is.EqualTo(1));
+                That(singleHit[0], Is.EqualTo(beta), "Moved entity must receive a newer sequence number than earlier occupant.");
+            }
+            finally
+            {
+                world.Dispose();
+            }
+        }
     }
 }
 

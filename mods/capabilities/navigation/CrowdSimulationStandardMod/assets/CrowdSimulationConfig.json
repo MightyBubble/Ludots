@@ -126,7 +126,7 @@
   },
   "sim": {
     "maxUnits": 50000,
-    "parallelWorkerCount": 4,
+    "parallelWorkerCount": 8,
     "simSecondsPerTickSecond": 10
   },
   "spawn": {

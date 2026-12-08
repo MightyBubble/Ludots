@@ -1,3 +1,4 @@
+using CrowdSimulationUiMod.Presentation;
 using System.Diagnostics;
 using System.Globalization;
 using Ludots.Core.CrowdSimulation.Movement;
@@ -78,11 +79,11 @@ public sealed class CrowdIncrementalRebakeBudgetTests
 
     private static void AssertFlashSteady(CrowdSimSession session)
     {
-        var demo = new S4DeployDemoRuntime(null);
+        var demo = new CrowdSandboxRuntime(null);
         demo.UseViewLabels(CrowdViewCatalog.Named(("route", "路线"), ("walkable", "可走"), ("wire", "线框")));
         demo.UsePalette(new[]
         {
-            new S4DeployDemoRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, SizeCm, 0, 0, "CrowdSimulation.S4.Template1"),
+            new CrowdSandboxRuntime.PaletteChoice("building", "building", "建筑", CrowdPlacementGesture.Point, SizeCm, 0, 0, "CrowdSimulation.S4.Template1"),
         });
         var presentation = new CrowdPresentationConfig
         {
@@ -116,7 +117,7 @@ public sealed class CrowdIncrementalRebakeBudgetTests
         var routes = new RouteVisualBuffer();
         var overlay = new ScreenOverlayBuffer();
         var feed = new CrowdHudFeed(demo, presentation, () => session, () => null, null);
-        var system = new S4DeployDemoPresentationSystem(demo, routes, overlay, () => session, presentation, feed);
+        var system = new CrowdSandboxPresentationSystem(demo, routes, overlay, () => session, presentation, feed);
         for (int i = 0; i < 2; i++)
         {
             overlay.Clear();
@@ -191,14 +192,21 @@ public sealed class CrowdIncrementalRebakeBudgetTests
 
     private static void WaitForLoad()
     {
-        string loadAtWindow = File.ReadAllText("/proc/loadavg").Trim();
+        const string path = "/proc/loadavg";
+        if (!OperatingSystem.IsLinux() || !File.Exists(path))
+        {
+            TestContext.Out.WriteLine($"rebake window load1=n/a cores={Environment.ProcessorCount} waitMs=0 load=non-linux");
+            return;
+        }
+
+        string loadAtWindow = File.ReadAllText(path).Trim();
         double load1 = double.Parse(loadAtWindow.Split(' ', 2)[0], CultureInfo.InvariantCulture);
         int cores = Environment.ProcessorCount;
         var wait = Stopwatch.StartNew();
         while (load1 > cores && wait.ElapsedMilliseconds < 180_000)
         {
             Thread.Sleep(5000);
-            loadAtWindow = File.ReadAllText("/proc/loadavg").Trim();
+            loadAtWindow = File.ReadAllText(path).Trim();
             load1 = double.Parse(loadAtWindow.Split(' ', 2)[0], CultureInfo.InvariantCulture);
         }
 

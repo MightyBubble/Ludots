@@ -354,7 +354,7 @@ public sealed partial class CommandBuffer : IDisposable
 
 #if EVENTS
                 // Entity also exists in add and the set component was added recently
-                if (Adds.Used.Length > i && Adds.Components[Adds.Used[i]].Contains(id))
+                if (used < Adds.Components.Length && Adds.Components[used] is { } addedArray && addedArray.Contains(id))
                 {
                     world.OnComponentAdded(entity, sparseArray.Type);
                 }
@@ -442,7 +442,7 @@ public sealed partial class CommandBuffer : IDisposable
     {
         Entities.Dispose();
         BufferedEntityInfo.Dispose();
-        Creates.Clear();
+        Creates.Dispose();
         Sets.Clear();
         Adds.Clear();
         Removes.Clear();

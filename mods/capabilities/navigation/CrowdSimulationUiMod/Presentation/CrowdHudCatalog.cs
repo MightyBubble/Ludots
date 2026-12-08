@@ -1,7 +1,9 @@
 using Ludots.Core.CrowdSimulation.Runtime;
 using Ludots.Core.CrowdSimulation.Units;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
 /// HUD 画选项用的名单与取值范围：兵种、移动层、半径级、阵型、放置面板格，以及部署数量 / 点击数量 / 避障频率的范围。
@@ -9,7 +11,7 @@ namespace Ludots.Core.CrowdSimulation.Presentation;
 /// </summary>
 public sealed class CrowdHudCatalog
 {
-    internal CrowdHudCatalog(CrowdSimSession session, IReadOnlyList<S4DeployDemoRuntime.PaletteChoice> palette, CrowdPlayerViewConfig? playerView, CrowdDebugRates? rates)
+    internal CrowdHudCatalog(CrowdSimSession session, IReadOnlyList<CrowdSandboxRuntime.PaletteChoice> palette, CrowdPlayerViewConfig? playerView, CrowdDebugRates? rates)
     {
         var config = session.Config;
         UnitTypes = config.UnitTypes.Select(t => t.Id).ToArray();

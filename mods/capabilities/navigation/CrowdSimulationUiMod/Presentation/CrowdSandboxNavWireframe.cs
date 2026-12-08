@@ -5,15 +5,17 @@ using Ludots.Core.CrowdSimulation.Nav;
 using Ludots.Core.CrowdSimulation.Units;
 using Ludots.Platform.Abstractions;
 
-namespace Ludots.Core.CrowdSimulation.Presentation;
+using Ludots.Core.CrowdSimulation.Presentation;
+
+namespace CrowdSimulationUiMod.Presentation;
 
 /// <summary>
-/// NavMesh + HPA 线框(S3 演示同款)。缓存键是(导航号, 结构重烘序, 变体 Version):
+/// NavMesh + HPA 线框（与路径检验视图同构）。缓存键是(导航号, 结构重烘序, 变体 Version):
 /// 原位揭示只递增 Version,不改 LastRebakeReport.ReportTick。
 /// 线段与标记全部写入临时表之后才替换缓存;中途失败保留上一份完整键。
 /// 认知变体未物化时本帧不提交、不写键,下帧重试。
 /// </summary>
-internal sealed class S4DeployNavWireframe
+internal sealed class CrowdSandboxNavWireframe
 {
     private List<(Vector2[] Pts, float Thick, Vector4 Color)> _lines = new();
     private List<(Vector2 Pos, RouteVisualMarkerShape Shape, float Radius, Vector4 Color)> _markers = new();
@@ -30,10 +32,10 @@ internal sealed class S4DeployNavWireframe
     {
         pending = false;
         rebuilt = false;
-        var group = S4DeployDemoViewProjector.DominantGroup(session);
+        var group = CrowdSandboxViewProjector.DominantGroup(session);
         int navId = group?.NavId ?? MinNavId(session);
         if (navId < 0)
-            throw new InvalidOperationException("S4 NavMesh 视图没有导航上下文。");
+            throw new InvalidOperationException("沙盒 NavMesh 视图没有导航上下文。");
         if (!session.TryGetMaterializedNav(navId, out var nav))
         {
             pending = true;
