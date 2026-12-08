@@ -831,7 +831,7 @@ namespace Ludots.Core.Engine
                 _jobScheduler = new JobScheduler(new JobScheduler.Config
                 {
                     ThreadPrefixName = "LudotsWorker",
-                    ThreadCount = 0, // Auto
+                    ThreadCount = Math.Clamp(Environment.ProcessorCount / 4, 4, 8),
                     MaxExpectedConcurrentJobs = 64,
                     StrictAllocationMode = false
                 });
@@ -3716,7 +3716,10 @@ namespace Ludots.Core.Engine
             // Hot-swap registered system references to prevent stale refs
             _worldToGridSyncSystem?.SetCoordinateConverter(SpatialCoords);
             if (_spatialPartition != null)
+            {
                 _spatialPartitionUpdateSystem?.SetPartition(_spatialPartition, WorldSizeSpec);
+                GetService(CoreServiceKeys.RuntimeEntitySpawnSystem)?.SetSpatialPartition(_spatialPartition, WorldSizeSpec);
+            }
         }
 
         private static int CeilDiv(int value, int divisor) => (value + divisor - 1) / divisor;

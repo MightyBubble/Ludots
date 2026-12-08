@@ -1,4 +1,5 @@
 using Arch.Core;
+using Arch.Core.Extensions.Internal;
 using Arch.Core.Utils;
 
 namespace Arch.Buffer;
@@ -33,7 +34,6 @@ public readonly struct StructuralEntity
 /// </summary>
 internal class StructuralSparseArray
 {
-
     /// <summary>
     ///     Initializes a new instance of the <see cref="StructuralSparseArray"/> class
     ///     with the specified <see cref="ComponentType"/> and an optional initial <paramref name="capacity"/> (default: 64).
@@ -76,9 +76,10 @@ internal class StructuralSparseArray
             // Resize entities
             if (index >= Entities.Length)
             {
-                var lenght = Entities.Length;
-                Array.Resize(ref Entities, index + 1);
-                Array.Fill(Entities, -1, lenght, index - lenght);
+                var length = Entities.Length;
+                var newLength = Math.Max(length, MathExtensions.NextPowerOfTwo(index + 1));
+                Array.Resize(ref Entities, newLength);
+                Array.Fill(Entities, -1, length, newLength - length);
             }
 
             Entities[index] = Size;
@@ -103,7 +104,10 @@ internal class StructuralSparseArray
     /// </summary>
     public void Clear()
     {
-        Array.Fill(Entities, -1, 0, Entities.Length);
+        if (Size > 0)
+        {
+            Array.Fill(Entities, -1, 0, Entities.Length);
+        }
         Size = 0;
     }
 }
@@ -176,7 +180,8 @@ internal class StructuralSparseSet
         {
             return;
         }
-        Array.Resize(ref Components, capacity + 1);
+        var newLength = Math.Max(4, MathExtensions.NextPowerOfTwo(capacity + 1));
+        Array.Resize(ref Components, newLength);
     }
     /// <summary>
     ///     Ensures the capacity for the <see cref="Used"/> array.
@@ -186,11 +191,12 @@ internal class StructuralSparseSet
     private void EnsureUsedCapacity(int capacity)
     {
         // Resize UsedSize array.
-        if (capacity < UsedSize)
+        if (capacity <= Used.Length)
         {
             return;
         }
-        Array.Resize(ref Used, UsedSize + 1);
+        var newLength = Math.Max(4, MathExtensions.NextPowerOfTwo(capacity));
+        Array.Resize(ref Used, newLength);
     }
 
     /// <summary>
@@ -302,9 +308,9 @@ internal class StructuralSparseSet
         Count = 0;
         Entities.Clear();
 
-        foreach (var sparset in Components)
+        for (var i = 0; i < UsedSize; i++)
         {
-            sparset?.Clear();
+            Components[Used[i]].Clear();
         }
     }
 }

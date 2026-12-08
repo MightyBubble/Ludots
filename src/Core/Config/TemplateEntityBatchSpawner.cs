@@ -207,16 +207,6 @@ namespace Ludots.Core.Config
                 signature += Component<PresentationLifecycleState>.Signature;
             }
 
-            if ((features & TemplateBatchSpawnFeatures.SpatialCellRef) != 0)
-            {
-                if (_partition == null || _worldSizeSpec.GridCellSizeCm <= 0)
-                {
-                    return false;
-                }
-
-                signature += Component<SpatialCellRef>.Signature;
-            }
-
             if ((features & TemplateBatchSpawnFeatures.PresenterRootBootstrapHandled) != 0)
             {
                 signature += Component<PresenterRootBootstrapHandled>.Signature;
@@ -248,15 +238,36 @@ namespace Ludots.Core.Config
                 signature = instanceInitializer.AppendSignature(signature);
             }
 
+            bool seedSpatialCellRef = (features & TemplateBatchSpawnFeatures.SpatialCellRef) != 0;
+            if (seedSpatialCellRef)
+            {
+                if (_partition == null || _worldSizeSpec.GridCellSizeCm <= 0)
+                {
+                    return false;
+                }
+
+                if (SignatureHasAnySpatialExclusion(in signature))
+                {
+                    seedSpatialCellRef = false;
+                }
+                else
+                {
+                    signature += Component<SpatialCellRef>.Signature;
+                }
+            }
+
             long createStart = Stopwatch.GetTimestamp();
             _world.Create(_scratchEntities.AsSpan(0, requests.Length), signature, requests.Length);
             LastWorldCreateMs = ElapsedMs(createStart);
 
+            TemplateBatchSpawnFeatures fillFeatures = (seedSpatialCellRef && instanceInitializer == null)
+                ? features
+                : features & ~TemplateBatchSpawnFeatures.SpatialCellRef;
             long fillStart = Stopwatch.GetTimestamp();
             FillCreatedBatch(
                 descriptor,
                 requests,
-                features,
+                fillFeatures,
                 _scratchEntities.AsSpan(0, requests.Length),
                 createdStableIds,
                 createdVisuals,
@@ -268,6 +279,11 @@ namespace Ludots.Core.Config
                     _world,
                     _scratchEntities.AsSpan(0, requests.Length),
                     instanceInitializerIndices.Slice(0, requests.Length));
+            }
+
+            if (seedSpatialCellRef && instanceInitializer != null)
+            {
+                SeedSpatialCellRefs(_scratchEntities.AsSpan(0, requests.Length));
             }
 
             if (requests.Length > LargestCreatedBatch)
@@ -381,6 +397,93 @@ namespace Ludots.Core.Config
                 chunkIndex++;
                 row = 0;
             }
+        }
+
+        private void SeedSpatialCellRefs(ReadOnlySpan<Entity> created)
+        {
+            if (created.Length == 0)
+            {
+                return;
+            }
+
+            Entity first = created[0];
+            Archetype archetype = _world.GetEntityDataArray()[first.Id].Archetype;
+            Slot slot = _world.GetSlot(first);
+
+            // 先完整校验本批初始化后的全部坐标边界，避免中途抛错导致部分实体已写入空间分区。
+            int validateBatchIndex = 0;
+            int validateChunkIndex = slot.ChunkIndex;
+            int validateRow = slot.Index;
+            while (validateBatchIndex < created.Length)
+            {
+                ref Chunk chunk = ref archetype.GetChunk(validateChunkIndex);
+                int run = Math.Min(chunk.Count - validateRow, created.Length - validateBatchIndex);
+                Span<WorldPositionCm> positions = chunk.GetSpan<WorldPositionCm>();
+                for (int offset = 0; offset < run; offset++)
+                {
+                    int componentIndex = validateRow + offset;
+                    Entity entity = created[validateBatchIndex + offset];
+                    WorldCmInt2 worldCm = positions[componentIndex].Value.ToWorldCmInt2();
+                    if (!_worldSizeSpec.Contains(worldCm))
+                    {
+                        throw new InvalidOperationException(
+                            $"SPATIAL.ERR.WorldPositionOutOfBounds entity={entity.Id}:{entity.WorldId} pos=({worldCm.X},{worldCm.Y}) bounds={_worldSizeSpec.Bounds} cell={_worldSizeSpec.GridCellSizeCm}");
+                    }
+                }
+
+                validateBatchIndex += run;
+                validateChunkIndex++;
+                validateRow = 0;
+            }
+
+            int batchIndex = 0;
+            int chunkIndex = slot.ChunkIndex;
+            int row = slot.Index;
+            while (batchIndex < created.Length)
+            {
+                ref Chunk chunk = ref archetype.GetChunk(chunkIndex);
+                int run = Math.Min(chunk.Count - row, created.Length - batchIndex);
+                Span<WorldPositionCm> positions = chunk.GetSpan<WorldPositionCm>();
+                Span<SpatialCellRef> spatialRefs = chunk.GetSpan<SpatialCellRef>();
+                for (int offset = 0; offset < run; offset++)
+                {
+                    int componentIndex = row + offset;
+                    Entity entity = created[batchIndex + offset];
+                    WorldCmInt2 worldCm = positions[componentIndex].Value.ToWorldCmInt2();
+                    int cellX = FloorDiv(worldCm.X, _worldSizeSpec.GridCellSizeCm);
+                    int cellY = FloorDiv(worldCm.Y, _worldSizeSpec.GridCellSizeCm);
+                    spatialRefs[componentIndex] = new SpatialCellRef
+                    {
+                        CellX = cellX,
+                        CellY = cellY,
+                        State = SpatialMembershipState.Active,
+                    };
+                    _partition!.Add(entity, cellX, cellY);
+                }
+
+                batchIndex += run;
+                chunkIndex++;
+                row = 0;
+            }
+        }
+
+        private static bool SignatureHasAnySpatialExclusion(in Signature signature)
+        {
+            int excludedId = Component<SpatialPartitionExcluded>.ComponentType.Id;
+            int suspendedId = Component<SuspendedTag>.ComponentType.Id;
+            int destroyPendingId = Component<PresentationDestroyPending>.ComponentType.Id;
+            int staticTransformId = Component<PresentationStaticTransform>.ComponentType.Id;
+            Span<ComponentType> components = signature.Components;
+            for (int i = 0; i < components.Length; i++)
+            {
+                int id = components[i].Id;
+                if (id == excludedId || id == suspendedId || id == destroyPendingId || id == staticTransformId)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static double ElapsedMs(long startTimestamp)

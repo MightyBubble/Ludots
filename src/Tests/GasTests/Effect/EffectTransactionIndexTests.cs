@@ -210,4 +210,109 @@ public sealed class EffectTransactionIndexTests
             Assert.That(world.Get<EffectPhaseListenerBuffer>(source).Count, Is.EqualTo(pass == 0 ? 2 : 0));
         }
     }
+
+    [Test]
+    public void StageSetParent_ReparentAcrossLazyResize_CommitsRollsBackAndReusesCleanly()
+    {
+        using var world = World.Create();
+        const int parentCount = 66;
+        var parents = new Entity[parentCount];
+        for (int i = 0; i < parentCount; i++)
+        {
+            parents[i] = world.Create(new ChildrenBuffer());
+        }
+
+        Entity oldParent = parents[parentCount - 1];
+        Entity newParent = parents[parentCount - 2];
+        Entity reparentedChild = world.Create(new ChildOf { Parent = oldParent });
+        world.Get<ChildrenBuffer>(oldParent).Add(in reparentedChild);
+
+        var fillerChildren = new Entity[63];
+        for (int i = 0; i < fillerChildren.Length; i++)
+        {
+            fillerChildren[i] = world.Create();
+        }
+
+        using (var rollbackTx = new EffectPhaseSideEffectTransaction(world, null, null, null, null, 256))
+        {
+            rollbackTx.Begin();
+            for (int i = 0; i < fillerChildren.Length; i++)
+            {
+                rollbackTx.StageSetParent(fillerChildren[i], parents[i], snapSubjectToParentPosition: false);
+            }
+            rollbackTx.StageSetParent(reparentedChild, newParent, snapSubjectToParentPosition: false);
+            rollbackTx.Rollback();
+        }
+
+        Assert.That(world.Get<ChildOf>(reparentedChild).Parent, Is.EqualTo(oldParent));
+        Assert.That(world.Get<ChildrenBuffer>(oldParent).Contains(in reparentedChild), Is.True);
+        Assert.That(world.Get<ChildrenBuffer>(newParent).Contains(in reparentedChild), Is.False);
+
+        using (var commitTx = new EffectPhaseSideEffectTransaction(world, null, null, null, null, 256))
+        {
+            commitTx.Begin();
+            for (int i = 0; i < fillerChildren.Length; i++)
+            {
+                commitTx.StageSetParent(fillerChildren[i], parents[i], snapSubjectToParentPosition: false);
+            }
+            commitTx.StageSetParent(reparentedChild, newParent, snapSubjectToParentPosition: false);
+            commitTx.Commit();
+
+            Assert.That(world.Get<ChildOf>(reparentedChild).Parent, Is.EqualTo(newParent));
+            Assert.That(world.Get<ChildrenBuffer>(newParent).Contains(in reparentedChild), Is.True);
+            Assert.That(world.Get<ChildrenBuffer>(oldParent).Contains(in reparentedChild), Is.False);
+
+            // Reuse committed transaction to reparent back.
+            commitTx.Begin();
+            commitTx.StageSetParent(reparentedChild, oldParent, snapSubjectToParentPosition: false);
+            commitTx.Commit();
+        }
+
+        Assert.That(world.Get<ChildOf>(reparentedChild).Parent, Is.EqualTo(oldParent));
+        Assert.That(world.Get<ChildrenBuffer>(oldParent).Contains(in reparentedChild), Is.True);
+        Assert.That(world.Get<ChildrenBuffer>(newParent).Contains(in reparentedChild), Is.False);
+    }
+
+    [Test]
+    public void StageAttach_ReparentAcrossLazyResize_CommitsCleanly()
+    {
+        using var world = World.Create();
+        const int parentCount = 66;
+        var parents = new Entity[parentCount];
+        for (int i = 0; i < parentCount; i++)
+        {
+            parents[i] = world.Create(
+                new ChildrenBuffer(),
+                WorldPositionCm.FromCm(i * 100, 0),
+                new FacingDirection { AngleRad = 0f });
+        }
+
+        Entity oldParent = parents[parentCount - 1];
+        Entity newParent = parents[parentCount - 2];
+        Entity reparentedChild = world.Create(
+            new ChildOf { Parent = oldParent },
+            WorldPositionCm.FromCm(0, 0),
+            new PreviousWorldPositionCm(),
+            new FacingDirection { AngleRad = 0f });
+        world.Get<ChildrenBuffer>(oldParent).Add(in reparentedChild);
+
+        var fillerChildren = new Entity[63];
+        for (int i = 0; i < fillerChildren.Length; i++)
+        {
+            fillerChildren[i] = world.Create();
+        }
+
+        using var commitTx = new EffectPhaseSideEffectTransaction(world, null, null, null, null, 256);
+        commitTx.Begin();
+        for (int i = 0; i < fillerChildren.Length; i++)
+        {
+            commitTx.StageSetParent(fillerChildren[i], parents[i], snapSubjectToParentPosition: false);
+        }
+        commitTx.StageAttach(reparentedChild, newParent, default);
+        commitTx.Commit();
+
+        Assert.That(world.Get<ChildOf>(reparentedChild).Parent, Is.EqualTo(newParent));
+        Assert.That(world.Get<ChildrenBuffer>(newParent).Contains(in reparentedChild), Is.True);
+        Assert.That(world.Get<ChildrenBuffer>(oldParent).Contains(in reparentedChild), Is.False);
+    }
 }
