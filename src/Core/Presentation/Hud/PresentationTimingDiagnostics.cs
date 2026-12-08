@@ -181,6 +181,8 @@ namespace Ludots.Core.Presentation.Hud
         public float LastHostPostTickMs { get; private set; }
         public float BeginDrawingMs { get; private set; }
         public float LastBeginDrawingMs { get; private set; }
+        public float ShadowDepthMs { get; private set; }
+        public float LastShadowDepthMs { get; private set; }
         public float Mode3DMs { get; private set; }
         public float LastMode3DMs { get; private set; }
         public float GroundOverlayRenderMs { get; private set; }
@@ -710,6 +712,12 @@ namespace Ludots.Core.Presentation.Hud
         {
             LastBeginDrawingMs = (float)sampleMs;
             BeginDrawingMs = Smooth(BeginDrawingMs, (float)sampleMs);
+        }
+
+        public void ObserveShadowDepth(double sampleMs)
+        {
+            LastShadowDepthMs = (float)sampleMs;
+            ShadowDepthMs = Smooth(ShadowDepthMs, (float)sampleMs);
         }
 
         public void ObserveMode3D(double sampleMs)

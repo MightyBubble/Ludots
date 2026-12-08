@@ -15,6 +15,7 @@ using Ludots.Core.Presentation.Hud;
 using Ludots.Core.Presentation.Terrain;
 using Ludots.Core.Scripting;
 using Ludots.Platform.Abstractions;
+using Schedulers;
 
 namespace Ludots.Core.Presentation.Systems
 {
@@ -45,6 +46,9 @@ namespace Ludots.Core.Presentation.Systems
         private float[] _projectedHeights = Array.Empty<float>();
         private Entity[] _staticPendingEntities = Array.Empty<Entity>();
         private readonly CommandBuffer _commandBuffer = new();
+        private Chunk[] _syncChunks = Array.Empty<Chunk>();
+        private HeightSampleChunkJob[] _sampleJobs = Array.Empty<HeightSampleChunkJob>();
+        private JobHandle[] _sampleHandles = Array.Empty<JobHandle>();
         private bool _warnedMissingHeightmap;
         private int _sampledThisFrame;
 
@@ -126,10 +130,30 @@ namespace Ludots.Core.Presentation.Systems
 
         private bool TrySyncFromHeightmap(IContinuousHeightmap heightmap, float alpha, int frameId, in QueryDescription query)
         {
-            bool any = false;
-            Fix64 fixedAlpha = Fix64.FromFloat(alpha);
+            int chunkCount = 0;
+            int totalEntities = 0;
             foreach (ref var chunk in _world.Query(in query))
             {
+                if (chunkCount >= _syncChunks.Length)
+                {
+                    Array.Resize(ref _syncChunks, Math.Max(64, _syncChunks.Length * 2));
+                }
+                _syncChunks[chunkCount++] = chunk;
+                totalEntities += chunk.Count;
+            }
+
+            if (chunkCount >= 8 &&
+                totalEntities >= 4096 &&
+                World.SharedJobScheduler is { IsMainThread: true } scheduler)
+            {
+                return TrySyncFromHeightmapParallel(scheduler, heightmap, alpha, frameId, chunkCount);
+            }
+
+            bool any = false;
+            Fix64 fixedAlpha = Fix64.FromFloat(alpha);
+            for (int ci = 0; ci < chunkCount; ci++)
+            {
+                ref Chunk chunk = ref _syncChunks[ci];
                 int count = chunk.Count;
                 EnsureProjectionCapacity(count);
 
@@ -142,7 +166,7 @@ namespace Ludots.Core.Presentation.Systems
                     ? chunk.GetSpan<ContinuousHeightmapSampleState>()
                     : Span<ContinuousHeightmapSampleState>.Empty;
 
-                if (previousPositions.Length == 0)
+                if (previousPositions.Length == 0 || alpha >= 0.9999f)
                 {
                     for (int index = 0; index < count; index++)
                     {
@@ -155,7 +179,11 @@ namespace Ludots.Core.Presentation.Systems
                 {
                     for (int index = 0; index < count; index++)
                     {
-                        Vector2 worldCm = Fix64Vec2.Lerp(previousPositions[index].Value, currentPositions[index].Value, fixedAlpha).ToVector2();
+                        Fix64Vec2 current = currentPositions[index].Value;
+                        Fix64Vec2 previous = previousPositions[index].Value;
+                        Vector2 worldCm = previous == current
+                            ? current.ToVector2()
+                            : Fix64Vec2.Lerp(previous, current, fixedAlpha).ToVector2();
                         _projectedXs[index] = worldCm.X;
                         _projectedYs[index] = worldCm.Y;
                     }
@@ -213,6 +241,161 @@ namespace Ludots.Core.Presentation.Systems
             }
 
             return any;
+        }
+
+        private bool TrySyncFromHeightmapParallel(
+            JobScheduler scheduler,
+            IContinuousHeightmap heightmap,
+            float alpha,
+            int frameId,
+            int chunkCount)
+        {
+            int workers = Math.Min(Math.Clamp(Environment.ProcessorCount / 2, 2, 8), chunkCount);
+            if (_sampleJobs.Length < workers)
+            {
+                var jobs = new HeightSampleChunkJob[workers];
+                for (int i = 0; i < _sampleJobs.Length; i++) jobs[i] = _sampleJobs[i];
+                for (int i = _sampleJobs.Length; i < workers; i++) jobs[i] = new HeightSampleChunkJob();
+                _sampleJobs = jobs;
+                _sampleHandles = new JobHandle[workers];
+            }
+
+            Fix64 fixedAlpha = Fix64.FromFloat(alpha);
+            bool useFullAlpha = alpha >= 0.9999f;
+            int baseLen = chunkCount / workers;
+            int rem = chunkCount % workers;
+            int start = 0;
+            for (int w = 0; w < workers; w++)
+            {
+                int len = baseLen + (w < rem ? 1 : 0);
+                var job = _sampleJobs[w];
+                job.Chunks = _syncChunks;
+                job.StartChunk = start;
+                job.EndChunk = start + len;
+                job.Heightmap = heightmap;
+                job.FixedAlpha = fixedAlpha;
+                job.UseFullAlpha = useFullAlpha;
+                job.FrameId = frameId;
+                job.SampledCount = 0;
+                job.AnySampled = false;
+                _sampleHandles[w] = scheduler.Schedule(job);
+                start += len;
+            }
+
+            scheduler.Flush();
+            bool any = false;
+            for (int w = 0; w < workers; w++)
+            {
+                _sampleHandles[w].Complete();
+                _sampledThisFrame += _sampleJobs[w].SampledCount;
+                any |= _sampleJobs[w].AnySampled;
+            }
+
+            return any;
+        }
+
+        private sealed class HeightSampleChunkJob : IJob
+        {
+            public Chunk[] Chunks = Array.Empty<Chunk>();
+            public int StartChunk;
+            public int EndChunk;
+            public IContinuousHeightmap Heightmap = null!;
+            public Fix64 FixedAlpha;
+            public bool UseFullAlpha;
+            public int FrameId;
+            public int SampledCount;
+            public bool AnySampled;
+            private float[] _xs = Array.Empty<float>();
+            private float[] _ys = Array.Empty<float>();
+            private float[] _heights = Array.Empty<float>();
+
+            public void Execute()
+            {
+                int sampled = 0;
+                bool any = false;
+                for (int ci = StartChunk; ci < EndChunk; ci++)
+                {
+                    ref Chunk chunk = ref Chunks[ci];
+                    int count = chunk.Count;
+                    if (_xs.Length < count)
+                    {
+                        int next = Math.Max(64, count);
+                        _xs = new float[next];
+                        _ys = new float[next];
+                        _heights = new float[next];
+                    }
+
+                    Span<WorldPositionCm> currentPositions = chunk.GetSpan<WorldPositionCm>();
+                    Span<VisualTransform> visuals = chunk.GetSpan<VisualTransform>();
+                    Span<PreviousWorldPositionCm> previousPositions = chunk.Has<PreviousWorldPositionCm>()
+                        ? chunk.GetSpan<PreviousWorldPositionCm>()
+                        : Span<PreviousWorldPositionCm>.Empty;
+                    Span<ContinuousHeightmapSampleState> heightSampleStates = chunk.Has<ContinuousHeightmapSampleState>()
+                        ? chunk.GetSpan<ContinuousHeightmapSampleState>()
+                        : Span<ContinuousHeightmapSampleState>.Empty;
+
+                    if (previousPositions.Length == 0 || UseFullAlpha)
+                    {
+                        for (int index = 0; index < count; index++)
+                        {
+                            Vector2 worldCm = currentPositions[index].Value.ToVector2();
+                            _xs[index] = worldCm.X;
+                            _ys[index] = worldCm.Y;
+                        }
+                    }
+                    else
+                    {
+                        for (int index = 0; index < count; index++)
+                        {
+                            Fix64Vec2 current = currentPositions[index].Value;
+                            Fix64Vec2 previous = previousPositions[index].Value;
+                            Vector2 worldCm = previous == current
+                                ? current.ToVector2()
+                                : Fix64Vec2.Lerp(previous, current, FixedAlpha).ToVector2();
+                            _xs[index] = worldCm.X;
+                            _ys[index] = worldCm.Y;
+                        }
+                    }
+
+                    if (!Heightmap.SampleHeightsCm(_xs.AsSpan(0, count), _ys.AsSpan(0, count), _heights.AsSpan(0, count)))
+                    {
+                        MarkHeightSamplesUnresolved(heightSampleStates, FrameId, count);
+                        continue;
+                    }
+
+                    if (heightSampleStates.IsEmpty)
+                    {
+                        for (int index = 0; index < count; index++)
+                        {
+                            float heightCm = _heights[index];
+                            if (!float.IsFinite(heightCm)) continue;
+                            visuals[index].Position.Y = WorldUnits.CmToM(heightCm);
+                            sampled++;
+                            any = true;
+                        }
+                    }
+                    else
+                    {
+                        for (int index = 0; index < count; index++)
+                        {
+                            float heightCm = _heights[index];
+                            if (!float.IsFinite(heightCm))
+                            {
+                                heightSampleStates[index] = new ContinuousHeightmapSampleState { FrameId = FrameId, Sampled = 0 };
+                                continue;
+                            }
+
+                            visuals[index].Position.Y = WorldUnits.CmToM(heightCm);
+                            heightSampleStates[index] = new ContinuousHeightmapSampleState { FrameId = FrameId, Sampled = 1 };
+                            sampled++;
+                            any = true;
+                        }
+                    }
+                }
+
+                SampledCount = sampled;
+                AnySampled = any;
+            }
         }
 
         private void TrySyncStaticPendingFromHeightmap(IContinuousHeightmap heightmap, float alpha, int frameId)

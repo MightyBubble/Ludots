@@ -7,7 +7,6 @@ using Ludots.Core.Presentation.Components;
 using Ludots.Core.Presentation.Hud;
 using Ludots.Platform.Abstractions;
 using Ludots.Core.Presentation.Rendering;
-using Ludots.Platform.Abstractions;
 
 namespace Ludots.Core.Presentation.Requests
 {
@@ -68,15 +67,30 @@ namespace Ludots.Core.Presentation.Requests
                 _visualProxyEmitter.ClearTransientProjection();
             }
 
-            bool hasTransientVisualProxy = false;
+            bool allVisualProxiesTransient =
+                _requests.StaticVisualProxyCount == 0 &&
+                _requests.TransientVisualProxyCount > 0 &&
+                !_requests.HasSkinnedVisualProxy;
+            bool hasDirectMovablePrimitives = _requests.DirectMovablePrimitiveCount > 0;
+            bool onlyTransientVisualProxies =
+                allVisualProxiesTransient &&
+                _requests.TransientVisualProxyCount == _requests.Ops.Length;
+            bool hasTransientVisualProxy = allVisualProxiesTransient || hasDirectMovablePrimitives;
             ReadOnlySpan<PresentationRequestOp> ops = _requests.Ops;
-            for (int i = 0; i < ops.Length; i++)
+            if (!onlyTransientVisualProxies && ops.Length > 0)
             {
+                for (int i = 0; i < ops.Length; i++)
+                {
                 PresentationRequestOp op = ops[i];
                 switch (op.Channel)
                 {
                     case PresentationRequestChannel.VisualProxy:
                     {
+                        if (allVisualProxiesTransient)
+                        {
+                            break;
+                        }
+
                         ref readonly PresentationVisualProxy proxy = ref _requests.VisualProxyAt(op.Slot).VisualProxy;
                         if (IsTransientVisualProxy(in proxy))
                         {
@@ -128,6 +142,7 @@ namespace Ludots.Core.Presentation.Requests
                     default:
                         throw new InvalidOperationException($"Unknown PresentationRequestChannel '{op.Channel}'.");
                 }
+                }
             }
 
             if (hasTransientVisualProxy && !_hadTransientVisualProjection)
@@ -158,18 +173,35 @@ namespace Ludots.Core.Presentation.Requests
 
             if (hasTransientVisualProxy)
             {
-                for (int i = 0; i < ops.Length; i++)
+                if (hasDirectMovablePrimitives)
                 {
-                    PresentationRequestOp op = ops[i];
-                    if (op.Channel != PresentationRequestChannel.VisualProxy)
-                    {
-                        continue;
-                    }
+                    bool allowZeroCopyBind = !allVisualProxiesTransient && _requests.VisualProxies.Length == 0;
+                    _visualProxyEmitter.EmitDirectMovablePrimitiveBatch(
+                        _requests.DirectMovablePrimitiveBackingArray,
+                        _requests.DirectMovablePrimitiveCount,
+                        _requests.DirectMovableStaticLaneCount,
+                        allowZeroCopyBind);
+                }
 
-                    ref readonly PresentationVisualProxy proxy = ref _requests.VisualProxyAt(op.Slot).VisualProxy;
-                    if (IsTransientVisualProxy(in proxy))
+                if (allVisualProxiesTransient)
+                {
+                    _visualProxyEmitter.EmitTransientNonSkinnedVisualProxyBatch(_requests.VisualProxies);
+                }
+                else if (_requests.VisualProxies.Length > 0)
+                {
+                    for (int i = 0; i < ops.Length; i++)
                     {
-                        _visualProxyEmitter.Emit(in proxy);
+                        PresentationRequestOp op = ops[i];
+                        if (op.Channel != PresentationRequestChannel.VisualProxy)
+                        {
+                            continue;
+                        }
+
+                        ref readonly PresentationVisualProxy proxy = ref _requests.VisualProxyAt(op.Slot).VisualProxy;
+                        if (IsTransientVisualProxy(in proxy))
+                        {
+                            _visualProxyEmitter.Emit(in proxy);
+                        }
                     }
                 }
             }

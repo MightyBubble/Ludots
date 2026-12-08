@@ -641,49 +641,84 @@ namespace Ludots.Core.Presentation.Systems
             float alpha)
         {
             Vector3 scale = ResolveScale(entity, in asset, presenterWorldScale);
-            float radius = MathF.Max(
-                ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayRadius, scale.X),
-                0.001f);
-            float innerRadius = Math.Clamp(
-                ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayInnerRadius, scale.Y),
-                0f,
-                radius);
-            float length = MathF.Max(
-                ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayLength, scale.X),
-                0.001f);
-            float width = MathF.Max(
-                ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayWidth, scale.Y),
-                0.001f);
-            float angle = MathF.Max(
-                DegreesToRadians(ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayAngle, 45f)),
-                0f);
-            float rotation = DegreesToRadians(ResolveOptionalFloatParam(
-                entity,
-                WellKnownPresenterParamKeys.OverlayRotation,
-                RadiansToDegrees(ResolveGroundOverlayRotation(presenterWorldFacing))));
             GroundOverlayShape shape = ResolveGroundOverlayShape(asset.AssetId);
             Vector4 fallbackColor = ResolveColor(entity, in asset, ResolveAuthoredColor(in slot));
-            Vector4 fillColor = ApplyAlpha(
-                ResolveOptionalColorParams(
-                    entity,
-                    WellKnownPresenterParamKeys.OverlayFillR,
-                    WellKnownPresenterParamKeys.OverlayFillG,
-                    WellKnownPresenterParamKeys.OverlayFillB,
-                    WellKnownPresenterParamKeys.OverlayFillA,
-                    fallbackColor),
-                alpha);
-            Vector4 borderColor = ApplyAlpha(
-                ResolveOptionalColorParams(
-                    entity,
-                    WellKnownPresenterParamKeys.OverlayBorderR,
-                    WellKnownPresenterParamKeys.OverlayBorderG,
-                    WellKnownPresenterParamKeys.OverlayBorderB,
-                    WellKnownPresenterParamKeys.OverlayBorderA,
-                    fallbackColor),
-                alpha);
-            float borderWidth = MathF.Max(
-                ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayBorderWidth, scale.Z),
-                0f);
+            float baseRotation = ResolveGroundOverlayRotation(presenterWorldFacing);
+
+            float radius;
+            float innerRadius;
+            float length;
+            float width;
+            float angle;
+            float rotation;
+            Vector4 fillColor;
+            Vector4 borderColor;
+            float borderWidth;
+
+            if (HasAnyFloatParamSource(entity))
+            {
+                radius = MathF.Max(
+                    ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayRadius, scale.X),
+                    0.001f);
+                innerRadius = shape == GroundOverlayShape.Ring
+                    ? Math.Clamp(
+                        ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayInnerRadius, scale.Y),
+                        0f,
+                        radius)
+                    : 0f;
+                length = shape == GroundOverlayShape.Line
+                    ? MathF.Max(
+                        ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayLength, scale.X),
+                        0.001f)
+                    : 0f;
+                width = shape == GroundOverlayShape.Line
+                    ? MathF.Max(
+                        ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayWidth, scale.Y),
+                        0.001f)
+                    : 0f;
+                angle = shape == GroundOverlayShape.Cone
+                    ? MathF.Max(
+                        DegreesToRadians(ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayAngle, 45f)),
+                        0f)
+                    : 0f;
+                rotation = _runtime.TryResolveFloat(entity, WellKnownPresenterParamKeys.OverlayRotation, out float rotationDegrees)
+                    ? DegreesToRadians(rotationDegrees)
+                    : baseRotation;
+                fillColor = ApplyAlpha(
+                    ResolveOptionalColorParams(
+                        entity,
+                        WellKnownPresenterParamKeys.OverlayFillR,
+                        WellKnownPresenterParamKeys.OverlayFillG,
+                        WellKnownPresenterParamKeys.OverlayFillB,
+                        WellKnownPresenterParamKeys.OverlayFillA,
+                        fallbackColor),
+                    alpha);
+                borderColor = ApplyAlpha(
+                    ResolveOptionalColorParams(
+                        entity,
+                        WellKnownPresenterParamKeys.OverlayBorderR,
+                        WellKnownPresenterParamKeys.OverlayBorderG,
+                        WellKnownPresenterParamKeys.OverlayBorderB,
+                        WellKnownPresenterParamKeys.OverlayBorderA,
+                        fallbackColor),
+                    alpha);
+                borderWidth = MathF.Max(
+                    ResolveOptionalFloatParam(entity, WellKnownPresenterParamKeys.OverlayBorderWidth, scale.Z),
+                    0f);
+            }
+            else
+            {
+                radius = MathF.Max(scale.X, 0.001f);
+                innerRadius = shape == GroundOverlayShape.Ring ? Math.Clamp(scale.Y, 0f, radius) : 0f;
+                length = shape == GroundOverlayShape.Line ? MathF.Max(scale.X, 0.001f) : 0f;
+                width = shape == GroundOverlayShape.Line ? MathF.Max(scale.Y, 0.001f) : 0f;
+                angle = shape == GroundOverlayShape.Cone ? DegreesToRadians(45f) : 0f;
+                rotation = baseRotation;
+                Vector4 defaultColor = ApplyAlpha(fallbackColor, alpha);
+                fillColor = defaultColor;
+                borderColor = defaultColor;
+                borderWidth = MathF.Max(scale.Z, 0f);
+            }
 
             GroundOverlayItem item = new GroundOverlayItem
             {
@@ -691,11 +726,11 @@ namespace Ludots.Core.Presentation.Systems
                 Shape = shape,
                 Center = position,
                 Radius = radius,
-                InnerRadius = shape == GroundOverlayShape.Ring ? innerRadius : 0f,
-                Angle = shape == GroundOverlayShape.Cone ? angle : 0f,
+                InnerRadius = innerRadius,
+                Angle = angle,
                 Rotation = rotation,
-                Length = shape == GroundOverlayShape.Line ? length : 0f,
-                Width = shape == GroundOverlayShape.Line ? width : 0f,
+                Length = length,
+                Width = width,
                 FillColor = fillColor,
                 BorderColor = borderColor,
                 BorderWidth = borderWidth,
@@ -828,6 +863,14 @@ namespace Ludots.Core.Presentation.Systems
         private float ResolveOptionalFloatParam(Entity entity, int paramKey, float fallback)
         {
             return _runtime.TryResolveFloat(entity, paramKey, out float value) ? value : fallback;
+        }
+
+        private bool HasAnyFloatParamSource(Entity entity)
+        {
+            return _world.IsAlive(entity) &&
+                (_world.Has<PresenterFloatParams>(entity) ||
+                 _world.Has<PresenterFloatDefaults>(entity) ||
+                 _world.Has<PresenterParent>(entity));
         }
 
         private Vector4 ResolveOptionalColorParams(
@@ -977,11 +1020,6 @@ namespace Ludots.Core.Presentation.Systems
         private static float DegreesToRadians(float degrees)
         {
             return degrees * (MathF.PI / 180f);
-        }
-
-        private static float RadiansToDegrees(float radians)
-        {
-            return radians * (180f / MathF.PI);
         }
 
         internal static Vector3 ResolvePosition(in PresenterState state, Vector3 resolvedRootPosition, float yDriftPerSecond)

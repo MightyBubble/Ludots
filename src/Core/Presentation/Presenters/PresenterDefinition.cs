@@ -1006,7 +1006,6 @@ namespace Ludots.Core.Presentation.Presenters
         {
             return asset.AssetKind is AssetKind.Mesh or AssetKind.SkinnedMesh or AssetKind.Decal or AssetKind.VFX or AssetKind.Surface &&
                    asset.ScaleParamKey < 0 &&
-                   asset.ColorParamKey < 0 &&
                    asset.MaterialParamKey < 0 &&
                    asset.AssetIdParamKey < 0 &&
                    asset.AssetSwapParamKey < 0 &&

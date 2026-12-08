@@ -185,6 +185,60 @@ namespace Ludots.Raylib.Render
             Rl.DrawMeshInstanced(mesh, _depthInstancedMaterial, transforms, count);
         }
 
+        internal void DrawMeshInstancedShadowFromVbo(Mesh mesh, uint instanceVboId, int startInstance, int count)
+        {
+            EnsureFrameActive();
+            if (count <= 0 || mesh.vaoId == 0 || mesh.triangleCount <= 0 || instanceVboId == 0)
+            {
+                return;
+            }
+
+            int locInstance = _depthInstancedShader.locs[(int)Rl.ShaderLocationIndex.SHADER_LOC_MATRIX_MODEL];
+            if (locInstance < 0)
+            {
+                return;
+            }
+
+            Gl43.UseProgram(_depthInstancedShader.id);
+            bool blendWasEnabled = Gl43.DisableBlendForOpaqueDraw();
+            Rl.SetShaderValueMatrix(
+                _depthInstancedShader,
+                _depthInstancedShader.locs[(int)Rl.ShaderLocationIndex.SHADER_LOC_MATRIX_MVP],
+                RaylibNativeResources.ComputeDrawMvp());
+            Gl43.BindVertexArray(mesh.vaoId);
+            Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, instanceVboId);
+            nint baseOffset = (nint)startInstance * 64;
+            for (int col = 0; col < 4; col++)
+            {
+                uint attrib = (uint)(locInstance + col);
+                Gl43.EnableVertexAttribArray(attrib);
+                Gl43.VertexAttribPointer(attrib, 4, Gl43.GL_FLOAT, false, 64, baseOffset + (col * 16));
+                Gl43.VertexAttribDivisor(attrib, 1);
+            }
+
+            if (mesh.indices != null)
+            {
+                int indexCount = checked(mesh.triangleCount * 3);
+                Gl43.DrawElementsInstanced(Gl43.GL_TRIANGLES, indexCount, Gl43.GL_UNSIGNED_SHORT, IntPtr.Zero, count);
+            }
+            else
+            {
+                Gl43.DrawArraysInstanced(Gl43.GL_TRIANGLES, 0, mesh.vertexCount, count);
+            }
+
+            for (int col = 0; col < 4; col++)
+            {
+                uint attrib = (uint)(locInstance + col);
+                Gl43.VertexAttribDivisor(attrib, 0);
+                Gl43.DisableVertexAttribArray(attrib);
+            }
+
+            Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, 0);
+            Gl43.BindVertexArray(0);
+            Gl43.UseProgram(0);
+            Gl43.RestoreBlend(blendWasEnabled);
+        }
+
         /// <summary>SSBO 蒙皮的深度直绘：姿势/实例 SSBO 由渲染器在派发期绑定（binding 2/3），
         /// 本方法只设 uniform 后经 glDrawElementsInstanced 绘制——与主 pass 同一合同：
         /// VAO 只含逐顶点属性，实例维由着色器经 gl_InstanceID 进 SSBO 取数；

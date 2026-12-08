@@ -52,6 +52,9 @@ namespace Ludots.Platform.Abstractions
         private int _count;
         private ProjectionSnapshot _frameProjection;
         private bool _hasFrameProjection;
+        private IPrimitiveDrawSnapshot? _deferredDynamicSource;
+        private float _deferredDynamicScaleMul = 1f;
+        private Func<int, ProceduralMeshBounds>? _deferredBoundsResolver;
 
         public PresentationFrameReceiptBuffer(int capacity)
         {
@@ -63,7 +66,14 @@ namespace Ludots.Platform.Abstractions
             _items = new PresentationFrameReceiptItem[capacity];
         }
 
-        public int Count => _count;
+        public int Count
+        {
+            get
+            {
+                MaterializeDeferredIfNeeded();
+                return _count;
+            }
+        }
 
         public int Capacity => _items.Length;
 
@@ -76,6 +86,8 @@ namespace Ludots.Platform.Abstractions
         public void BeginFrame()
         {
             _count = 0;
+            _deferredDynamicSource = null;
+            _deferredBoundsResolver = null;
             _hasFrameProjection = false;
             ProjectionRevision = -1;
             AdvanceFrameRevision();
@@ -89,6 +101,8 @@ namespace Ludots.Platform.Abstractions
             }
 
             _count = 0;
+            _deferredDynamicSource = null;
+            _deferredBoundsResolver = null;
             _frameProjection = projection;
             _hasFrameProjection = projection.Resolution.X > 0f && projection.Resolution.Y > 0f;
             ProjectionRevision = projectionRevision;
@@ -97,6 +111,62 @@ namespace Ludots.Platform.Abstractions
 
         private void AdvanceFrameRevision() =>
             FrameRevision = FrameRevision == int.MaxValue ? 1 : FrameRevision + 1;
+
+        public void RecordSubmittedDynamicSnapshotDeferred(
+            IPrimitiveDrawSnapshot source,
+            float scaleMul,
+            Func<int, ProceduralMeshBounds> boundsResolver)
+        {
+            if (source == null)
+            {
+                return;
+            }
+            ArgumentNullException.ThrowIfNull(boundsResolver);
+
+            if (_deferredDynamicSource != null)
+            {
+                MaterializeDeferredIfNeeded();
+            }
+
+            _deferredDynamicSource = source;
+            _deferredDynamicScaleMul = scaleMul;
+            _deferredBoundsResolver = boundsResolver;
+        }
+
+        private void MaterializeDeferredIfNeeded()
+        {
+            IPrimitiveDrawSnapshot? source = _deferredDynamicSource;
+            if (source == null)
+            {
+                return;
+            }
+
+            _deferredDynamicSource = null;
+            float scaleMul = _deferredDynamicScaleMul;
+            Func<int, ProceduralMeshBounds>? boundsResolver = _deferredBoundsResolver;
+            _deferredBoundsResolver = null;
+            ReadOnlySpan<PrimitiveDrawItem> span = source.GetSpan();
+            for (int i = 0; i < span.Length; i++)
+            {
+                ref readonly PrimitiveDrawItem item = ref span[i];
+                if (item.Visibility != VisualVisibility.Visible ||
+                    item.AssetKind != AssetKind.Mesh)
+                {
+                    continue;
+                }
+
+                ProceduralMeshBounds localBounds = boundsResolver!(item.MeshAssetId);
+                RecordSubmitted(
+                    item.OwnerStableId,
+                    item.StableId,
+                    item.TemplateId,
+                    item.Position,
+                    item.Position,
+                    item.Rotation,
+                    item.Scale * scaleMul,
+                    localBounds);
+            }
+        }
 
         public void RecordSubmitted(
             int ownerStableId,
@@ -148,14 +218,18 @@ namespace Ludots.Platform.Abstractions
                 localBounds);
         }
 
-        public ReadOnlySpan<PresentationFrameReceiptItem> GetSpan() =>
-            new(_items, 0, _count);
+        public ReadOnlySpan<PresentationFrameReceiptItem> GetSpan()
+        {
+            MaterializeDeferredIfNeeded();
+            return new(_items, 0, _count);
+        }
 
         public bool HasOnscreenInstance(
             int ownerStableId,
             int templateId,
             in ProjectionSnapshot projection)
         {
+            MaterializeDeferredIfNeeded();
             if (ownerStableId <= 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(ownerStableId));
@@ -186,6 +260,7 @@ namespace Ludots.Platform.Abstractions
 
         public PresentationTemplateReceiptSummary[] BuildTemplateSummaries(in ProjectionSnapshot projection)
         {
+            MaterializeDeferredIfNeeded();
             var instances = new Dictionary<long, InstanceProjection>(_count);
             for (int i = 0; i < _count; i++)
             {
@@ -230,6 +305,7 @@ namespace Ludots.Platform.Abstractions
         public PresentationOnscreenInstanceReceipt[] BuildOnscreenInstanceReceipts(
             in ProjectionSnapshot projection)
         {
+            MaterializeDeferredIfNeeded();
             var instances = new Dictionary<long, InstanceProjection>(_count);
             for (int i = 0; i < _count; i++)
             {
@@ -297,6 +373,7 @@ namespace Ludots.Platform.Abstractions
             int templateId,
             bool filterByTemplate)
         {
+            MaterializeDeferredIfNeeded();
             var onscreen = new PresentationFrameReceiptItem[_count];
             int onscreenCount = 0;
             for (int i = 0; i < _count; i++)
