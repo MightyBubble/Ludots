@@ -8,6 +8,7 @@ using Ludots.Core.Mathematics.FixedPoint;
 using Ludots.Core.Presentation.Components;
 using System.Numerics;
 using Ludots.Platform.Abstractions;
+using Schedulers;
 
 namespace Ludots.Core.Presentation.Systems
 {
@@ -60,6 +61,9 @@ namespace Ludots.Core.Presentation.Systems
             .WithAll<WorldPositionCm, PreviousWorldPositionCm, VisualTransform, FacingDirection, CullState>()
             .WithNone<PresentationStaticTransform>();
         private readonly CommandBuffer _commandBuffer = new();
+        private Chunk[] _syncChunks = Array.Empty<Chunk>();
+        private SyncPositionsChunkJob[] _syncJobs = Array.Empty<SyncPositionsChunkJob>();
+        private JobHandle[] _syncHandles = Array.Empty<JobHandle>();
 
         public WorldToVisualSyncSystem(World world) : base(world)
         {
@@ -103,8 +107,21 @@ namespace Ludots.Core.Presentation.Systems
 
         private void SyncPositions(in QueryDescription query, Fix64 alpha)
         {
-            foreach (ref Chunk chunk in World.Query(in query))
+            int chunkCount = CollectChunks(in query);
+            if (chunkCount == 0)
             {
+                return;
+            }
+
+            if (chunkCount >= 8 && World.SharedJobScheduler is { IsMainThread: true } scheduler)
+            {
+                RunSyncParallel(scheduler, chunkCount, alpha, withFacing: false);
+                return;
+            }
+
+            for (int ci = 0; ci < chunkCount; ci++)
+            {
+                ref Chunk chunk = ref _syncChunks[ci];
                 ReadOnlySpan<WorldPositionCm> currents = chunk.GetSpan<WorldPositionCm>();
                 ReadOnlySpan<PreviousWorldPositionCm> previouses = chunk.GetSpan<PreviousWorldPositionCm>();
                 Span<VisualTransform> visuals = chunk.GetSpan<VisualTransform>();
@@ -118,8 +135,21 @@ namespace Ludots.Core.Presentation.Systems
 
         private void SyncPositionsWithFacing(in QueryDescription query, Fix64 alpha)
         {
-            foreach (ref Chunk chunk in World.Query(in query))
+            int chunkCount = CollectChunks(in query);
+            if (chunkCount == 0)
             {
+                return;
+            }
+
+            if (chunkCount >= 8 && World.SharedJobScheduler is { IsMainThread: true } scheduler)
+            {
+                RunSyncParallel(scheduler, chunkCount, alpha, withFacing: true);
+                return;
+            }
+
+            for (int ci = 0; ci < chunkCount; ci++)
+            {
+                ref Chunk chunk = ref _syncChunks[ci];
                 ReadOnlySpan<WorldPositionCm> currents = chunk.GetSpan<WorldPositionCm>();
                 ReadOnlySpan<PreviousWorldPositionCm> previouses = chunk.GetSpan<PreviousWorldPositionCm>();
                 Span<VisualTransform> visuals = chunk.GetSpan<VisualTransform>();
@@ -129,6 +159,125 @@ namespace Ludots.Core.Presentation.Systems
                 {
                     visuals[i].Position = InterpolateToVisual(in previouses[i].Value, in currents[i].Value, alpha);
                     visuals[i].Rotation = WorldPlane2D.FacingRadToVisualYRotation(facings[i].AngleRad);
+                }
+            }
+        }
+
+        private int CollectChunks(in QueryDescription query)
+        {
+            const int InitialChunkCapacity = 128;
+            int chunkCount = 0;
+            foreach (ref Chunk chunk in World.Query(in query))
+            {
+                if (chunkCount >= _syncChunks.Length)
+                {
+                    Array.Resize(ref _syncChunks, Math.Max(InitialChunkCapacity, _syncChunks.Length * 2));
+                }
+                _syncChunks[chunkCount++] = chunk;
+            }
+
+            return chunkCount;
+        }
+
+        private void RunSyncParallel(JobScheduler scheduler, int chunkCount, Fix64 alpha, bool withFacing)
+        {
+            int workers = Math.Min(Math.Clamp(Environment.ProcessorCount / 2, 2, 8), chunkCount);
+            if (_syncJobs.Length < workers)
+            {
+                var jobs = new SyncPositionsChunkJob[workers];
+                for (int i = 0; i < _syncJobs.Length; i++) jobs[i] = _syncJobs[i];
+                for (int i = _syncJobs.Length; i < workers; i++) jobs[i] = new SyncPositionsChunkJob();
+                _syncJobs = jobs;
+                _syncHandles = new JobHandle[workers];
+            }
+
+            int baseLen = chunkCount / workers;
+            int rem = chunkCount % workers;
+            int start = 0;
+            for (int w = 0; w < workers; w++)
+            {
+                int len = baseLen + (w < rem ? 1 : 0);
+                var job = _syncJobs[w];
+                job.Chunks = _syncChunks;
+                job.StartChunk = start;
+                job.EndChunk = start + len;
+                job.Alpha = alpha;
+                job.WithFacing = withFacing;
+                _syncHandles[w] = scheduler.Schedule(job);
+                start += len;
+            }
+
+            scheduler.Flush();
+            for (int w = 0; w < workers; w++)
+            {
+                _syncHandles[w].Complete();
+            }
+        }
+
+        private sealed class SyncPositionsChunkJob : IJob
+        {
+            public Chunk[] Chunks = Array.Empty<Chunk>();
+            public int StartChunk;
+            public int EndChunk;
+            public Fix64 Alpha;
+            public bool WithFacing;
+
+            public void Execute()
+            {
+                Fix64 alpha = Alpha;
+                bool fullAlpha = alpha == Fix64.OneValue;
+                if (WithFacing)
+                {
+                    for (int ci = StartChunk; ci < EndChunk; ci++)
+                    {
+                        ref Chunk chunk = ref Chunks[ci];
+                        ReadOnlySpan<WorldPositionCm> currents = chunk.GetSpan<WorldPositionCm>();
+                        ReadOnlySpan<PreviousWorldPositionCm> previouses = chunk.GetSpan<PreviousWorldPositionCm>();
+                        Span<VisualTransform> visuals = chunk.GetSpan<VisualTransform>();
+                        ReadOnlySpan<FacingDirection> facings = chunk.GetSpan<FacingDirection>();
+                        int count = chunk.Count;
+                        if (fullAlpha)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                visuals[i].Position = WorldPlane2D.LogicCmToVisualMeters(in currents[i].Value);
+                                visuals[i].Rotation = WorldPlane2D.FacingRadToVisualYRotation(facings[i].AngleRad);
+                            }
+                        }
+                        else
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                visuals[i].Position = InterpolateToVisual(in previouses[i].Value, in currents[i].Value, alpha);
+                                visuals[i].Rotation = WorldPlane2D.FacingRadToVisualYRotation(facings[i].AngleRad);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (int ci = StartChunk; ci < EndChunk; ci++)
+                    {
+                        ref Chunk chunk = ref Chunks[ci];
+                        ReadOnlySpan<WorldPositionCm> currents = chunk.GetSpan<WorldPositionCm>();
+                        ReadOnlySpan<PreviousWorldPositionCm> previouses = chunk.GetSpan<PreviousWorldPositionCm>();
+                        Span<VisualTransform> visuals = chunk.GetSpan<VisualTransform>();
+                        int count = chunk.Count;
+                        if (fullAlpha)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                visuals[i].Position = WorldPlane2D.LogicCmToVisualMeters(in currents[i].Value);
+                            }
+                        }
+                        else
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                visuals[i].Position = InterpolateToVisual(in previouses[i].Value, in currents[i].Value, alpha);
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -121,6 +121,7 @@ namespace Ludots.Adapter.Raylib
         private readonly GlobalFieldVisualBuffer? _globalFieldVisualBuffer;
         private readonly ScreenOverlayBuffer? _screenOverlayBuffer;
         private readonly PresentationTimingDiagnostics? _presentationTiming;
+        private readonly RaylibGroundOverlayBatchRenderer _groundOverlayRenderer = new();
 
         private readonly RaylibFramePass[] _lastExecutedPasses = new RaylibFramePass[MaxPassesPerFrame];
         private int _lastExecutedPassCount;
@@ -231,8 +232,12 @@ namespace Ludots.Adapter.Raylib
                             RenderWaterRefraction(in frame, in waterFrame);
                             break;
                         case RaylibFramePass.ShadowDepth:
+                        {
+                            long shadowDepthStart = Stopwatch.GetTimestamp();
                             RenderShadowDepth(in frame);
+                            _presentationTiming?.ObserveShadowDepth(ElapsedMs(shadowDepthStart));
                             break;
+                        }
                         case RaylibFramePass.BeginWorld3D:
                         {
                             long mode3DStart = Stopwatch.GetTimestamp();
@@ -268,7 +273,7 @@ namespace Ludots.Adapter.Raylib
                             emptyBufferWarned = DrawPrimitiveVisuals(in frame, emptyBufferWarned);
                             break;
                         case RaylibFramePass.GroundOverlay:
-                            DrawGroundOverlays(frame.CleanPerformanceMode);
+                            DrawGroundOverlays(in frame);
                             break;
                         case RaylibFramePass.SplineRibbon:
                             DrawSplineRibbons(frame.CleanPerformanceMode);
@@ -347,6 +352,11 @@ namespace Ludots.Adapter.Raylib
                 return;
             }
 
+            if (!WasPlanned(plan, passCount, RaylibFramePass.ShadowDepth))
+            {
+                _presentationTiming.ObserveShadowDepth(0d);
+            }
+
             if (!WasPlanned(plan, passCount, RaylibFramePass.Terrain))
             {
                 _presentationTiming.ObserveTerrain(0d, 0d, 0, 0);
@@ -383,6 +393,7 @@ namespace Ludots.Adapter.Raylib
 
         public void Dispose()
         {
+            _groundOverlayRenderer.Dispose();
             _shadowMap?.Dispose();
             _shadowMap = null;
         }
@@ -866,14 +877,15 @@ namespace Ludots.Adapter.Raylib
             return emptyBufferWarned;
         }
 
-        private void DrawGroundOverlays(bool cleanPerformanceMode)
+        private void DrawGroundOverlays(in RaylibRenderFrame frame)
         {
-            if (!cleanPerformanceMode &&
+            if (!frame.CleanPerformanceMode &&
                 _engine.TryGetService(CoreServiceKeys.GroundOverlayBuffer, out GroundOverlayBuffer overlays) &&
                 overlays.Count > 0)
             {
                 long groundOverlayStart = Stopwatch.GetTimestamp();
-                RaylibWorldOverlayRenderer.DrawGroundOverlays(overlays);
+                Camera3D activeCamera = frame.ActiveCamera;
+                _groundOverlayRenderer.DrawGroundOverlays(overlays, in activeCamera);
                 _presentationTiming?.ObserveGroundOverlayRender(ElapsedMs(groundOverlayStart), overlays.Count);
                 return;
             }

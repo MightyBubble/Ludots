@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using Arch.Core;
 using Arch.Core.Extensions.Dangerous;
+using Arch.LowLevel.Jagged;
 using Arch.System;
 using Ludots.Core.Components;
 using Ludots.Core.Mathematics;
@@ -11,6 +12,7 @@ using Ludots.Core.Presentation.Components;
 using Ludots.Core.Presentation.Hud;
 using Ludots.Core.Presentation.Presenters;
 using Ludots.Platform.Abstractions;
+using Schedulers;
 
 namespace Ludots.Core.Presentation.Systems
 {
@@ -35,6 +37,9 @@ namespace Ludots.Core.Presentation.Systems
         private readonly PresentationTimingDiagnostics? _timingDiagnostics;
         private readonly PresenterEntityRuntime _runtime;
         private readonly PresenterDefinitionRegistry? _definitions;
+        private Chunk[] _ownerSyncChunks = Array.Empty<Chunk>();
+        private OwnerTransformSyncJob[] _ownerSyncJobs = Array.Empty<OwnerTransformSyncJob>();
+        private JobHandle[] _ownerSyncHandles = Array.Empty<JobHandle>();
 
         public bool DebugSyncPathAssertionsEnabled { get; set; }
 
@@ -247,9 +252,46 @@ namespace Ludots.Core.Presentation.Systems
 
         private bool SyncSingleRootOwnerPayloads()
         {
-            bool anyChanged = false;
+            int chunkCount = 0;
             foreach (ref var chunk in World.Query(in OwnerPayloadTransformSyncQuery))
             {
+                if (chunkCount >= _ownerSyncChunks.Length)
+                {
+                    Array.Resize(ref _ownerSyncChunks, Math.Max(64, _ownerSyncChunks.Length * 2));
+                }
+                _ownerSyncChunks[chunkCount++] = chunk;
+            }
+
+            if (chunkCount >= 8 && World.SharedJobScheduler is { IsMainThread: true } scheduler)
+            {
+                return SyncSingleRootOwnerPayloadsParallel(scheduler, chunkCount);
+            }
+
+            bool anyChanged = false;
+            JaggedArray<EntityData> entityData = World.GetEntityDataArray();
+            int entityDataLength = entityData.Capacity;
+            Archetype? cachedArchetype = null;
+            bool cachedArchetypeEligible = false;
+            bool cachedHasState = false;
+            bool cachedHasChildren = false;
+            bool cachedHasStaticStable = false;
+            bool cachedHasRetained = false;
+            bool cachedHasEmitWork = false;
+            int cachedChunkIndex = -1;
+            PresenterWorldPosition[]? cachedPositions = null;
+            PresenterWorldPlanePosition[]? cachedPlanePositions = null;
+            PresenterWorldRotation[]? cachedRotations = null;
+            PresenterWorldFacing[]? cachedFacings = null;
+            PresenterWorldScale[]? cachedScales = null;
+            PresenterEmitCache[]? cachedEmitCaches = null;
+            PresenterState[]? cachedStates = null;
+            int cachedDefId = int.MinValue;
+            bool cachedHasDefOffset = false;
+            Vector3 cachedDefOffset = default;
+
+            for (int ci = 0; ci < chunkCount; ci++)
+            {
+                ref Chunk chunk = ref _ownerSyncChunks[ci];
                 Span<WorldPositionCm> worldPositions = chunk.GetSpan<WorldPositionCm>();
                 Span<VisualTransform> visuals = chunk.GetSpan<VisualTransform>();
                 Span<PresentationOwnerHasPresenterPayload> payloads = chunk.GetSpan<PresentationOwnerHasPresenterPayload>();
@@ -261,18 +303,65 @@ namespace Ludots.Core.Presentation.Systems
                     ref readonly PresentationOwnerHasPresenterPayload payload = ref payloads[index];
                     if (payload.RootCount != 1 ||
                         payload.SingleRootTransformSync == 0 ||
-                        payload.SingleRootPresenter == Entity.Null ||
-                        !World.IsAlive(payload.SingleRootPresenter) ||
-                        !World.Has<PresenterWorldPosition>(payload.SingleRootPresenter) ||
-                        !World.Has<PresenterWorldPlanePosition>(payload.SingleRootPresenter) ||
-                        !World.Has<PresenterWorldRotation>(payload.SingleRootPresenter) ||
-                        !World.Has<PresenterWorldFacing>(payload.SingleRootPresenter) ||
-                        !World.Has<PresenterWorldScale>(payload.SingleRootPresenter) ||
-                        !World.Has<PresenterEmitCache>(payload.SingleRootPresenter))
+                        payload.SingleRootPresenter == Entity.Null)
                     {
                         continue;
                     }
 
+                    Entity presenter = payload.SingleRootPresenter;
+                    if ((uint)presenter.Id >= (uint)entityDataLength)
+                    {
+                        continue;
+                    }
+
+                    ref readonly EntityData data = ref entityData[presenter.Id];
+                    Archetype? archetype = data.Archetype;
+                    if (archetype == null || data.Version != presenter.Version)
+                    {
+                        continue;
+                    }
+
+                    if (!ReferenceEquals(archetype, cachedArchetype))
+                    {
+                        cachedArchetype = archetype;
+                        cachedChunkIndex = -1;
+                        cachedArchetypeEligible =
+                            archetype.Has<PresenterWorldPosition>() &&
+                            archetype.Has<PresenterWorldPlanePosition>() &&
+                            archetype.Has<PresenterWorldRotation>() &&
+                            archetype.Has<PresenterWorldFacing>() &&
+                            archetype.Has<PresenterWorldScale>() &&
+                            archetype.Has<PresenterEmitCache>();
+                        if (cachedArchetypeEligible)
+                        {
+                            cachedHasState = archetype.Has<PresenterState>();
+                            cachedHasChildren = archetype.Has<PresenterChildren>();
+                            cachedHasStaticStable = archetype.Has<PerfStaticStableVisual>();
+                            cachedHasRetained = archetype.Has<PerfRetainedPresentationRequest>();
+                            cachedHasEmitWork = archetype.Has<PerfHasEmitWork>();
+                        }
+                    }
+
+                    if (!cachedArchetypeEligible)
+                    {
+                        continue;
+                    }
+
+                    int chunkIndex = data.Slot.ChunkIndex;
+                    if (chunkIndex != cachedChunkIndex)
+                    {
+                        cachedChunkIndex = chunkIndex;
+                        ref Chunk presenterChunk = ref archetype.GetChunk(chunkIndex);
+                        cachedPositions = presenterChunk.GetArray<PresenterWorldPosition>();
+                        cachedPlanePositions = presenterChunk.GetArray<PresenterWorldPlanePosition>();
+                        cachedRotations = presenterChunk.GetArray<PresenterWorldRotation>();
+                        cachedFacings = presenterChunk.GetArray<PresenterWorldFacing>();
+                        cachedScales = presenterChunk.GetArray<PresenterWorldScale>();
+                        cachedEmitCaches = presenterChunk.GetArray<PresenterEmitCache>();
+                        cachedStates = cachedHasState ? presenterChunk.GetArray<PresenterState>() : null;
+                    }
+
+                    int row = data.Slot.Index;
                     VisualTransform ownerTransform = visuals[index];
                     Vector3 newPosition = ownerTransform.Position;
                     Vector2 newPlanePosition = worldPositions[index].Value.ToVector2();
@@ -285,18 +374,36 @@ namespace Ludots.Core.Presentation.Systems
                         }
                         : default;
                     Vector3 newScale = VisualMath.NormalizeScale(ownerTransform.Scale);
-                    if (World.Has<PresenterState>(payload.SingleRootPresenter) &&
-                        _definitions.TryGet(World.Get<PresenterState>(payload.SingleRootPresenter).DefId, out PresenterDefinition singleRootDefinition))
+                    if (cachedStates != null)
                     {
-                        newPosition += singleRootDefinition.PositionOffset;
-                        newPlanePosition = WorldPlane2D.VisualMetersToLogicCm(in newPosition);
+                        int defId = cachedStates[row].DefId;
+                        if (defId != cachedDefId)
+                        {
+                            cachedDefId = defId;
+                            if (_definitions.TryGet(defId, out PresenterDefinition singleRootDefinition))
+                            {
+                                cachedHasDefOffset = true;
+                                cachedDefOffset = singleRootDefinition.PositionOffset;
+                            }
+                            else
+                            {
+                                cachedHasDefOffset = false;
+                                cachedDefOffset = default;
+                            }
+                        }
+
+                        if (cachedHasDefOffset)
+                        {
+                            newPosition += cachedDefOffset;
+                            newPlanePosition = WorldPlane2D.VisualMetersToLogicCm(in newPosition);
+                        }
                     }
 
-                    ref PresenterWorldPosition position = ref World.Get<PresenterWorldPosition>(payload.SingleRootPresenter);
-                    ref PresenterWorldPlanePosition planePosition = ref World.Get<PresenterWorldPlanePosition>(payload.SingleRootPresenter);
-                    ref PresenterWorldRotation rotation = ref World.Get<PresenterWorldRotation>(payload.SingleRootPresenter);
-                    ref PresenterWorldFacing facing = ref World.Get<PresenterWorldFacing>(payload.SingleRootPresenter);
-                    ref PresenterWorldScale scale = ref World.Get<PresenterWorldScale>(payload.SingleRootPresenter);
+                    ref PresenterWorldPosition position = ref cachedPositions![row];
+                    ref PresenterWorldPlanePosition planePosition = ref cachedPlanePositions![row];
+                    ref PresenterWorldRotation rotation = ref cachedRotations![row];
+                    ref PresenterWorldFacing facing = ref cachedFacings![row];
+                    ref PresenterWorldScale scale = ref cachedScales![row];
                     bool changed =
                         position.Value != newPosition ||
                         planePosition.ValueCm != newPlanePosition ||
@@ -316,15 +423,310 @@ namespace Ludots.Core.Presentation.Systems
                     rotation.Value = newRotation;
                     facing = newFacing;
                     scale.Value = newScale;
-                    MarkEmitDirty(payload.SingleRootPresenter, positionOnly);
-                    if (SyncFastAttachedChildren(payload.SingleRootPresenter, in newPosition, in newRotation, in newFacing, in newScale))
+                    if (cachedHasStaticStable || cachedHasRetained || !cachedHasEmitWork)
                     {
-                        PropagateInheritedChildTransforms(payload.SingleRootPresenter);
+                        _runtime.MarkCompiledTransformDrivenEmitDirty(
+                            presenter,
+                            ref cachedEmitCaches![row],
+                            cachedHasStaticStable,
+                            cachedHasRetained,
+                            positionOnly);
+                    }
+
+                    if (cachedHasChildren &&
+                        SyncFastAttachedChildren(presenter, in newPosition, in newRotation, in newFacing, in newScale))
+                    {
+                        PropagateInheritedChildTransforms(presenter);
+                    }
+
+                    if (!cachedHasEmitWork)
+                    {
+                        entityData = World.GetEntityDataArray();
+                        entityDataLength = entityData.Capacity;
+                        cachedArchetype = null;
+                        cachedChunkIndex = -1;
                     }
                 }
             }
 
             return anyChanged;
+        }
+
+        private bool SyncSingleRootOwnerPayloadsParallel(JobScheduler scheduler, int chunkCount)
+        {
+            int workers = Math.Min(Math.Clamp(Environment.ProcessorCount / 2, 2, 8), chunkCount);
+            if (_ownerSyncJobs.Length < workers)
+            {
+                var jobs = new OwnerTransformSyncJob[workers];
+                for (int i = 0; i < _ownerSyncJobs.Length; i++) jobs[i] = _ownerSyncJobs[i];
+                for (int i = _ownerSyncJobs.Length; i < workers; i++) jobs[i] = new OwnerTransformSyncJob();
+                _ownerSyncJobs = jobs;
+                _ownerSyncHandles = new JobHandle[workers];
+            }
+
+            JaggedArray<EntityData> entityData = World.GetEntityDataArray();
+            int entityDataCapacity = entityData.Capacity;
+            int baseLen = chunkCount / workers;
+            int rem = chunkCount % workers;
+            int start = 0;
+            for (int w = 0; w < workers; w++)
+            {
+                int len = baseLen + (w < rem ? 1 : 0);
+                var job = _ownerSyncJobs[w];
+                job.Chunks = _ownerSyncChunks;
+                job.StartChunk = start;
+                job.EndChunk = start + len;
+                job.EntityData = entityData;
+                job.EntityDataCapacity = entityDataCapacity;
+                job.Definitions = _definitions;
+                job.AnyChanged = false;
+                job.DeferredCount = 0;
+                _ownerSyncHandles[w] = scheduler.Schedule(job);
+                start += len;
+            }
+
+            scheduler.Flush();
+            bool anyChanged = false;
+            for (int w = 0; w < workers; w++)
+            {
+                _ownerSyncHandles[w].Complete();
+                anyChanged |= _ownerSyncJobs[w].AnyChanged;
+            }
+
+            for (int w = 0; w < workers; w++)
+            {
+                var job = _ownerSyncJobs[w];
+                int deferred = job.DeferredCount;
+                for (int i = 0; i < deferred; i++)
+                {
+                    ref readonly DeferredSingleRootSync item = ref job.Deferred[i];
+                    if (item.HasStaticStable || item.HasRetained || !item.HasEmitWork)
+                    {
+                        MarkEmitDirty(item.Presenter, item.PositionOnly);
+                    }
+
+                    if (item.HasChildren &&
+                        SyncFastAttachedChildren(item.Presenter, in item.Position, in item.Rotation, in item.Facing, in item.Scale))
+                    {
+                        PropagateInheritedChildTransforms(item.Presenter);
+                    }
+                }
+            }
+
+            return anyChanged;
+        }
+
+        private struct DeferredSingleRootSync
+        {
+            public Entity Presenter;
+            public Vector3 Position;
+            public Quaternion Rotation;
+            public PresenterWorldFacing Facing;
+            public Vector3 Scale;
+            public bool PositionOnly;
+            public bool HasStaticStable;
+            public bool HasRetained;
+            public bool HasEmitWork;
+            public bool HasChildren;
+        }
+
+        private sealed class OwnerTransformSyncJob : IJob
+        {
+            public Chunk[] Chunks = Array.Empty<Chunk>();
+            public int StartChunk;
+            public int EndChunk;
+            public JaggedArray<EntityData> EntityData = null!;
+            public int EntityDataCapacity;
+            public PresenterDefinitionRegistry? Definitions;
+            public bool AnyChanged;
+            public DeferredSingleRootSync[] Deferred = new DeferredSingleRootSync[64];
+            public int DeferredCount;
+
+            public void Execute()
+            {
+                bool anyChanged = false;
+                int deferred = 0;
+                JaggedArray<EntityData> entityData = EntityData;
+                int entityDataLength = EntityDataCapacity;
+                PresenterDefinitionRegistry? definitions = Definitions;
+                Archetype? cachedArchetype = null;
+                bool cachedArchetypeEligible = false;
+                bool cachedHasState = false;
+                bool cachedHasChildren = false;
+                bool cachedHasStaticStable = false;
+                bool cachedHasRetained = false;
+                bool cachedHasEmitWork = false;
+                int cachedChunkIndex = -1;
+                PresenterWorldPosition[]? cachedPositions = null;
+                PresenterWorldPlanePosition[]? cachedPlanePositions = null;
+                PresenterWorldRotation[]? cachedRotations = null;
+                PresenterWorldFacing[]? cachedFacings = null;
+                PresenterWorldScale[]? cachedScales = null;
+                PresenterState[]? cachedStates = null;
+                int cachedDefId = int.MinValue;
+                bool cachedHasDefOffset = false;
+                Vector3 cachedDefOffset = default;
+
+                for (int ci = StartChunk; ci < EndChunk; ci++)
+                {
+                    ref Chunk chunk = ref Chunks[ci];
+                    int count = chunk.Count;
+                    Span<WorldPositionCm> worldPositions = chunk.GetSpan<WorldPositionCm>();
+                    Span<VisualTransform> visuals = chunk.GetSpan<VisualTransform>();
+                    Span<PresentationOwnerHasPresenterPayload> payloads = chunk.GetSpan<PresentationOwnerHasPresenterPayload>();
+                    bool hasFacings = chunk.Has<FacingDirection>();
+                    Span<FacingDirection> ownerFacings = hasFacings ? chunk.GetSpan<FacingDirection>() : default;
+
+                    for (int index = 0; index < count; index++)
+                    {
+                        ref readonly PresentationOwnerHasPresenterPayload payload = ref payloads[index];
+                        if (payload.RootCount != 1 ||
+                            payload.SingleRootTransformSync == 0 ||
+                            payload.SingleRootPresenter == Entity.Null)
+                        {
+                            continue;
+                        }
+
+                        Entity presenter = payload.SingleRootPresenter;
+                        if ((uint)presenter.Id >= (uint)entityDataLength)
+                        {
+                            continue;
+                        }
+
+                        ref readonly EntityData data = ref entityData[presenter.Id];
+                        Archetype? archetype = data.Archetype;
+                        if (archetype == null || data.Version != presenter.Version)
+                        {
+                            continue;
+                        }
+
+                        if (!ReferenceEquals(archetype, cachedArchetype))
+                        {
+                            cachedArchetype = archetype;
+                            cachedChunkIndex = -1;
+                            cachedArchetypeEligible =
+                                archetype.Has<PresenterWorldPosition>() &&
+                                archetype.Has<PresenterWorldPlanePosition>() &&
+                                archetype.Has<PresenterWorldRotation>() &&
+                                archetype.Has<PresenterWorldFacing>() &&
+                                archetype.Has<PresenterWorldScale>() &&
+                                archetype.Has<PresenterEmitCache>();
+                            if (cachedArchetypeEligible)
+                            {
+                                cachedHasState = archetype.Has<PresenterState>();
+                                cachedHasChildren = archetype.Has<PresenterChildren>();
+                                cachedHasStaticStable = archetype.Has<PerfStaticStableVisual>();
+                                cachedHasRetained = archetype.Has<PerfRetainedPresentationRequest>();
+                                cachedHasEmitWork = archetype.Has<PerfHasEmitWork>();
+                            }
+                        }
+
+                        if (!cachedArchetypeEligible)
+                        {
+                            continue;
+                        }
+
+                        int chunkIndex = data.Slot.ChunkIndex;
+                        if (chunkIndex != cachedChunkIndex)
+                        {
+                            cachedChunkIndex = chunkIndex;
+                            ref Chunk presenterChunk = ref archetype.GetChunk(chunkIndex);
+                            cachedPositions = presenterChunk.GetArray<PresenterWorldPosition>();
+                            cachedPlanePositions = presenterChunk.GetArray<PresenterWorldPlanePosition>();
+                            cachedRotations = presenterChunk.GetArray<PresenterWorldRotation>();
+                            cachedFacings = presenterChunk.GetArray<PresenterWorldFacing>();
+                            cachedScales = presenterChunk.GetArray<PresenterWorldScale>();
+                            cachedStates = cachedHasState ? presenterChunk.GetArray<PresenterState>() : null;
+                        }
+
+                        int row = data.Slot.Index;
+                        VisualTransform ownerTransform = visuals[index];
+                        Vector3 newPosition = ownerTransform.Position;
+                        Vector2 newPlanePosition = worldPositions[index].Value.ToVector2();
+                        Quaternion newRotation = VisualMath.NormalizeOrIdentity(ownerTransform.Rotation);
+                        PresenterWorldFacing newFacing = hasFacings
+                            ? new PresenterWorldFacing
+                            {
+                                AngleRad = ownerFacings[index].AngleRad,
+                                HasValue = 1,
+                            }
+                            : default;
+                        Vector3 newScale = VisualMath.NormalizeScale(ownerTransform.Scale);
+                        if (cachedStates != null && definitions != null)
+                        {
+                            int defId = cachedStates[row].DefId;
+                            if (defId != cachedDefId)
+                            {
+                                cachedDefId = defId;
+                                if (definitions.TryGet(defId, out PresenterDefinition singleRootDefinition))
+                                {
+                                    cachedHasDefOffset = true;
+                                    cachedDefOffset = singleRootDefinition.PositionOffset;
+                                }
+                                else
+                                {
+                                    cachedHasDefOffset = false;
+                                    cachedDefOffset = default;
+                                }
+                            }
+
+                            if (cachedHasDefOffset)
+                            {
+                                newPosition += cachedDefOffset;
+                                newPlanePosition = WorldPlane2D.VisualMetersToLogicCm(in newPosition);
+                            }
+                        }
+
+                        ref PresenterWorldPosition position = ref cachedPositions![row];
+                        ref PresenterWorldPlanePosition planePosition = ref cachedPlanePositions![row];
+                        ref PresenterWorldRotation rotation = ref cachedRotations![row];
+                        ref PresenterWorldFacing facing = ref cachedFacings![row];
+                        ref PresenterWorldScale scale = ref cachedScales![row];
+                        bool changed =
+                            position.Value != newPosition ||
+                            planePosition.ValueCm != newPlanePosition ||
+                            rotation.Value != newRotation ||
+                            facing.AngleRad != newFacing.AngleRad ||
+                            facing.HasValue != newFacing.HasValue ||
+                            scale.Value != newScale;
+                        if (!changed)
+                        {
+                            continue;
+                        }
+
+                        anyChanged = true;
+                        bool positionOnly = scale.Value == newScale;
+                        position.Value = newPosition;
+                        planePosition.ValueCm = newPlanePosition;
+                        rotation.Value = newRotation;
+                        facing = newFacing;
+                        scale.Value = newScale;
+                        if (cachedHasStaticStable || cachedHasRetained || !cachedHasEmitWork || cachedHasChildren)
+                        {
+                            if (deferred >= Deferred.Length)
+                            {
+                                Array.Resize(ref Deferred, Deferred.Length * 2);
+                            }
+                            Deferred[deferred++] = new DeferredSingleRootSync
+                            {
+                                Presenter = presenter,
+                                Position = newPosition,
+                                Rotation = newRotation,
+                                Facing = newFacing,
+                                Scale = newScale,
+                                PositionOnly = positionOnly,
+                                HasStaticStable = cachedHasStaticStable,
+                                HasRetained = cachedHasRetained,
+                                HasEmitWork = cachedHasEmitWork,
+                                HasChildren = cachedHasChildren,
+                            };
+                        }
+                    }
+                }
+
+                AnyChanged = anyChanged;
+                DeferredCount = deferred;
+            }
         }
 
         private void SyncOwnerPayloadAttachedChildren()

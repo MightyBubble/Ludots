@@ -160,7 +160,10 @@ public sealed unsafe class RaylibGpuCrowdLane : IDisposable
             _activeCount = count;
             LastPreparedCount = count;
             LastPackMs = (Stopwatch.GetTimestamp() - packStart) * 1000d / Stopwatch.Frequency;
-            _staticPacked = true;
+            if (_config.StaticBatch)
+            {
+                _staticPacked = true;
+            }
         }
 
         long poseStart = Stopwatch.GetTimestamp();

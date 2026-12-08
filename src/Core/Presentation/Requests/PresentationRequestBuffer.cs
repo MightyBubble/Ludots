@@ -10,6 +10,8 @@ namespace Ludots.Core.Presentation.Requests
     public sealed class PresentationRequestBuffer
     {
         private readonly VisualProxyChannelItem[] _visualProxies;
+        private PrimitiveDrawItem[] _directMovablePrimitives;
+        private PrimitiveDrawItem[] _directMovablePrimitivesBack;
         private readonly GroundOverlayChannelItem[] _groundOverlays;
         private readonly WorldHudChannelItem[] _worldHud;
         private readonly SplineRibbonChannelItem[] _splineRibbons;
@@ -18,6 +20,11 @@ namespace Ludots.Core.Presentation.Requests
         private readonly Entity[] _clearTransients;
         private readonly PresentationRequestOp[] _ops;
         private int _visualProxyCount;
+        private int _directMovablePrimitiveCount;
+        private int _directMovableStaticLaneCount;
+        private int _transientVisualProxyCount;
+        private int _staticVisualProxyCount;
+        private bool _hasSkinnedVisualProxy;
         private int _groundOverlayCount;
         private int _worldHudCount;
         private int _splineRibbonCount;
@@ -34,6 +41,8 @@ namespace Ludots.Core.Presentation.Requests
         public PresentationRequestBuffer(in PresentationRequestChannelCapacities capacities)
         {
             _visualProxies = new VisualProxyChannelItem[capacities.VisualProxy];
+            _directMovablePrimitives = new PrimitiveDrawItem[capacities.VisualProxy];
+            _directMovablePrimitivesBack = new PrimitiveDrawItem[capacities.VisualProxy];
             _groundOverlays = new GroundOverlayChannelItem[capacities.GroundOverlay];
             _worldHud = new WorldHudChannelItem[capacities.WorldHud];
             _splineRibbons = new SplineRibbonChannelItem[capacities.SplineRibbon];
@@ -43,7 +52,9 @@ namespace Ludots.Core.Presentation.Requests
             _ops = new PresentationRequestOp[capacities.TotalOperationCapacity];
         }
 
-        public int Count => _opCount;
+        public int Count => _opCount + _directMovablePrimitiveCount;
+
+        internal int OpCount => _opCount;
 
         public int Capacity => _ops.Length;
 
@@ -52,6 +63,39 @@ namespace Ludots.Core.Presentation.Requests
         internal int ClearTransientCount => _clearTransientCount;
 
         internal ReadOnlySpan<VisualProxyChannelItem> VisualProxies => _visualProxies.AsSpan(0, _visualProxyCount);
+
+        internal ReadOnlySpan<PrimitiveDrawItem> DirectMovablePrimitives => _directMovablePrimitives.AsSpan(0, _directMovablePrimitiveCount);
+
+        internal PrimitiveDrawItem[] DirectMovablePrimitiveBackingArray => _directMovablePrimitives;
+
+        internal int DirectMovablePrimitiveCount => _directMovablePrimitiveCount;
+
+        internal int DirectMovableStaticLaneCount => _directMovableStaticLaneCount;
+
+        internal Span<PrimitiveDrawItem> ReserveDirectMovablePrimitives(int count, int staticLaneCount)
+        {
+            if (count <= 0)
+            {
+                return Span<PrimitiveDrawItem>.Empty;
+            }
+
+            if (_directMovablePrimitiveCount + count > _directMovablePrimitives.Length)
+            {
+                throw new InvalidOperationException(
+                    $"PresentationRequestBuffer direct movable primitive channel overflowed (count={_directMovablePrimitiveCount + count}, capacity={_directMovablePrimitives.Length}).");
+            }
+
+            int start = _directMovablePrimitiveCount;
+            _directMovablePrimitiveCount += count;
+            _directMovableStaticLaneCount += staticLaneCount;
+            return _directMovablePrimitives.AsSpan(start, count);
+        }
+
+        internal int TransientVisualProxyCount => _transientVisualProxyCount;
+
+        internal int StaticVisualProxyCount => _staticVisualProxyCount;
+
+        internal bool HasSkinnedVisualProxy => _hasSkinnedVisualProxy;
 
         public void AddVisualProxy(Entity owner, in PresentationVisualProxy proxy)
         {
@@ -63,6 +107,18 @@ namespace Ludots.Core.Presentation.Requests
                 Owner = owner,
                 VisualProxy = proxy,
             };
+            if (proxy.Mobility == VisualMobility.Movable || proxy.RenderPath.IsSkinnedLane())
+            {
+                _transientVisualProxyCount++;
+            }
+            else
+            {
+                _staticVisualProxyCount++;
+            }
+            if (proxy.RenderPath.IsSkinnedLane())
+            {
+                _hasSkinnedVisualProxy = true;
+            }
             RecordOp(PresentationRequestChannel.VisualProxy, slot);
         }
 
@@ -261,6 +317,15 @@ namespace Ludots.Core.Presentation.Requests
         public void Clear()
         {
             _visualProxyCount = 0;
+            if (_directMovablePrimitiveCount > 0)
+            {
+                (_directMovablePrimitives, _directMovablePrimitivesBack) = (_directMovablePrimitivesBack, _directMovablePrimitives);
+            }
+            _directMovablePrimitiveCount = 0;
+            _directMovableStaticLaneCount = 0;
+            _transientVisualProxyCount = 0;
+            _staticVisualProxyCount = 0;
+            _hasSkinnedVisualProxy = false;
             _groundOverlayCount = 0;
             _worldHudCount = 0;
             _splineRibbonCount = 0;

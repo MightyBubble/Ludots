@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Raylib_cs;
 using Rl = Raylib_cs.Raylib;
 using Ludots.Platform.Abstractions;
@@ -61,6 +64,26 @@ namespace Ludots.Raylib.Render
 
         private readonly List<Batch> _cubeBatches = new List<Batch>(16);
         private readonly List<Batch> _sphereBatches = new List<Batch>(16);
+        private readonly Dictionary<(int MeshAssetId, int MaterialId, uint ColorKey), ModelInstanceBatch> _dynamicModelBatches = new();
+        private readonly List<(int MeshAssetId, int MaterialId, uint ColorKey)> _activeDynamicModelBatchKeys = new(16);
+        private readonly List<(int MeshAssetId, int MaterialId, uint ColorKey)> _staleDynamicModelBatchKeys = new(16);
+        private readonly Stack<RaylibMatrix[]> _dynamicModelTransformPool = new(16);
+        private readonly Stack<GlMat4[]> _dynamicModelGlTransformPool = new(16);
+        private int _dynamicModelBatchGeneration;
+        private IPrimitiveDrawSnapshot? _preparedDynamicFrameDraw;
+        private int _preparedDynamicFrameCount;
+        private float _preparedDynamicFrameScaleMul;
+        private int _preparedDynamicMeshCount;
+        private bool _preparedDynamicFrameValid;
+        private bool _preparedDynamicVboUploaded;
+        private uint _dynamicInstanceVboId;
+        private int _dynamicInstanceVboCapacity;
+        private GlMat4[] _dynamicInstanceStaging = Array.Empty<GlMat4>();
+        private ParallelShadowModelWorker[] _parallelShadowWorkers = Array.Empty<ParallelShadowModelWorker>();
+        private readonly List<(int MeshAssetId, int MaterialId, uint ColorKey)> _parallelShadowKeys = new(32);
+        private readonly Dictionary<(int MeshAssetId, int MaterialId, uint ColorKey), int> _parallelShadowKeyIndex = new(32);
+        private readonly List<ParallelShadowBatchEntry> _parallelShadowBatches = new(32);
+        private bool _preparedParallelShadowActive;
         private readonly Dictionary<long, ModelInstanceBatch> _modelInstanceBatches = new Dictionary<long, ModelInstanceBatch>();
         private readonly Dictionary<RaylibIsmRenderBridge.Bucket, ModelInstanceBatch> _staticModelInstanceBatches = new();
         private readonly Dictionary<RaylibIsmRenderBridge.Bucket, ModelInstanceBatch> _shadowInstanceBatches = new();
@@ -85,6 +108,10 @@ namespace Ludots.Raylib.Render
         private readonly RaylibVegetationCutoutRenderer _vegetationCutout = new();
         private double _frameTimeSeconds;
         private PresentationFrameReceiptBuffer? _frameReceipts;
+        private IRenderMeshAssets? _deferredReceiptMeshes;
+        private Func<int, ProceduralMeshBounds>? _deferredReceiptBoundsResolver;
+        private uint _parallelShadowGeneration;
+        private RaylibMatrix[] _shadowFallbackTransforms = Array.Empty<RaylibMatrix>();
         private int _receiptSourceOwnerStableId;
         private int _receiptSourceVisualStableId;
         private int _receiptSourceTemplateId;
@@ -747,7 +774,35 @@ namespace Ludots.Raylib.Render
                     }
 
                     long dynamicLaneStart = Stopwatch.GetTimestamp();
-                    DrawSnapshotDynamicLanes(span, camera, meshes, scaleMul, skinnedBatchActive: skinnedBatch != null);
+                    if (_preparedDynamicFrameValid &&
+                        ReferenceEquals(_preparedDynamicFrameDraw, draw) &&
+                        _preparedDynamicFrameCount == span.Length &&
+                        MathF.Abs(_preparedDynamicFrameScaleMul - scaleMul) <= 1e-6f)
+                    {
+                        _preparedDynamicFrameValid = false;
+                        _preparedDynamicFrameDraw = null;
+                        LastMeshVisualCount += _preparedDynamicMeshCount;
+                        TotalMeshVisualCount += _preparedDynamicMeshCount;
+                        if (_frameReceipts != null)
+                        {
+                            _deferredReceiptMeshes = meshes;
+                            _deferredReceiptBoundsResolver ??= ResolveDeferredReceiptBounds;
+                            _frameReceipts.RecordSubmittedDynamicSnapshotDeferred(draw, scaleMul, _deferredReceiptBoundsResolver);
+                        }
+                        if (_preparedParallelShadowActive)
+                        {
+                            FlushPreparedParallelShadowBatches(meshes);
+                        }
+                        else
+                        {
+                            FlushInstancedBatches(meshes);
+                        }
+                    }
+                    else
+                    {
+                        InvalidatePreparedDynamicFrame();
+                        DrawSnapshotDynamicLanes(span, camera, meshes, scaleMul, skinnedBatchActive: skinnedBatch != null);
+                    }
                     LastImmediateDrawMs = (Stopwatch.GetTimestamp() - dynamicLaneStart) * 1000d / Stopwatch.Frequency;
 
                     return;
@@ -765,6 +820,7 @@ namespace Ludots.Raylib.Render
             }
             finally
             {
+                InvalidatePreparedDynamicFrame();
                 _vfxRenderer.EndFrame();
                 _frameContinuousHeightmap = null;
             }
@@ -782,28 +838,290 @@ namespace Ludots.Raylib.Render
             if (meshes == null) throw new ArgumentNullException(nameof(meshes));
 
             PumpAssetUploads();
+            InvalidatePreparedDynamicFrame();
 
             EnsureInitialized();
-            var span = draw.GetSpan();
-            for (int i = 0; i < span.Length; i++)
+            if (!Gl43.Initialized)
             {
-                ref readonly var item = ref span[i];
-                if (item.Visibility != VisualVisibility.Visible ||
-                    item.AssetKind == AssetKind.VFX ||
-                    item.AssetKind == AssetKind.Decal)
+                Gl43.Initialize();
+            }
+            bool usePersistentVbo = Gl43.Initialized;
+            var span = draw.GetSpan();
+            if (usePersistentVbo &&
+                span.Length >= 8192 &&
+                TryDrawParallelHomogeneousModelShadows(draw, span, meshes, shadow, scaleMul))
+            {
+                DrawInstancedBatchLaneShadows(meshes, shadow, scaleMul);
+                return;
+            }
+
+            bool canShareWithMainPass = span.Length > 0;
+            int preparedMeshCount = 0;
+            int lastMeshAssetId = int.MinValue;
+            int lastMaterialId = int.MinValue;
+            MeshAssetDescriptor lastDescriptor = default;
+            MaterialBlendMode lastBlendMode = MaterialBlendMode.Opaque;
+            bool lastCastsShadow = true;
+            bool hasCachedGlBatch = false;
+            (int MeshAssetId, int MaterialId, uint ColorKey) cachedGlKey = default;
+            GlMat4[]? cachedGlArray = null;
+            int cachedGlCount = 0;
+            try
+            {
+                for (int i = 0; i < span.Length; i++)
                 {
-                    continue;
+                    ref readonly var item = ref span[i];
+                    if (item.Visibility != VisualVisibility.Visible ||
+                        item.AssetKind == AssetKind.VFX ||
+                        item.AssetKind == AssetKind.Decal)
+                    {
+                        if (item.AssetKind == AssetKind.VFX || item.AssetKind == AssetKind.Decal)
+                        {
+                            canShareWithMainPass = false;
+                        }
+                        continue;
+                    }
+
+                    if (item.MeshAssetId != lastMeshAssetId)
+                    {
+                        if (!meshes.TryGetDescriptor(item.MeshAssetId, out lastDescriptor))
+                        {
+                            throw new InvalidOperationException(
+                                $"{nameof(RaylibPrimitiveRenderer)} cannot shadow unknown meshAssetId={item.MeshAssetId}.");
+                        }
+
+                        lastMeshAssetId = item.MeshAssetId;
+                    }
+
+                    if (item.MaterialId != lastMaterialId)
+                    {
+                        lastBlendMode = RaylibMaterialDrawState.ResolveBlendMode(
+                            _materials,
+                            item.MaterialId,
+                            MaterialBlendMode.Opaque,
+                            $"{nameof(RaylibPrimitiveRenderer)} shadow");
+                        lastCastsShadow = RaylibMaterialDrawState.CastsShadow(lastBlendMode);
+                        lastMaterialId = item.MaterialId;
+                    }
+
+                    if (!lastCastsShadow)
+                    {
+                        canShareWithMainPass = false;
+                        continue;
+                    }
+
+                    if (item.AssetKind != AssetKind.Mesh ||
+                        item.Mobility != VisualMobility.Movable ||
+                        item.RenderPath.IsSkinnedLane() ||
+                        item.RenderPath.IsSurfaceLane() ||
+                        item.Color.W < 0.999f)
+                    {
+                        canShareWithMainPass = false;
+                    }
+
+                    Vector3 scaled = item.Scale * scaleMul;
+                    if (lastBlendMode == MaterialBlendMode.Opaque)
+                    {
+                        if (lastDescriptor.Type == MeshAssetType.Primitive &&
+                            lastDescriptor.PrimitiveKind is PrimitiveMeshKind.Cube or PrimitiveMeshKind.Sphere)
+                        {
+                            RaylibMatrix matrix = CreateTrsMatrix(item.Position, item.Rotation, scaled);
+                            uint colorKey = RaylibInstancedMaterialPipeline.PackRgba(item.Color);
+                            if (lastDescriptor.PrimitiveKind == PrimitiveMeshKind.Cube)
+                            {
+                                AddInstance(_cubeBatches, colorKey, item.MaterialId, in matrix);
+                            }
+                            else
+                            {
+                                AddInstance(_sphereBatches, colorKey, item.MaterialId, in matrix);
+                            }
+
+                            preparedMeshCount++;
+                            continue;
+                        }
+
+                        if (lastDescriptor.Type == MeshAssetType.Model)
+                        {
+                            if (usePersistentVbo)
+                            {
+                                uint colorKey = RaylibInstancedMaterialPipeline.PackRgba(item.Color);
+                                (int MeshAssetId, int MaterialId, uint ColorKey) key = (item.MeshAssetId, item.MaterialId, colorKey);
+                                if (!hasCachedGlBatch || key != cachedGlKey)
+                                {
+                                    if (hasCachedGlBatch)
+                                    {
+                                        CommitCachedDynamicModelGlBatch(cachedGlKey, cachedGlArray!, cachedGlCount);
+                                    }
+
+                                    AcquireCachedDynamicModelGlBatch(key, out cachedGlArray, out cachedGlCount);
+                                    cachedGlKey = key;
+                                    hasCachedGlBatch = true;
+                                }
+
+                                if (cachedGlCount >= cachedGlArray!.Length)
+                                {
+                                    Array.Resize(ref cachedGlArray, cachedGlArray.Length * 2);
+                                }
+
+                                cachedGlArray[cachedGlCount++] = CreateGlTrsMatrix(item.Position, item.Rotation, scaled);
+                            }
+                            else
+                            {
+                                RaylibMatrix matrix = CreateTrsMatrix(item.Position, item.Rotation, scaled);
+                                SubmitModelMatrix(item.MeshAssetId, in matrix, item.Color, item.MaterialId);
+                            }
+                            preparedMeshCount++;
+                            continue;
+                        }
+                    }
+
+                    if (hasCachedGlBatch)
+                    {
+                        CommitCachedDynamicModelGlBatch(cachedGlKey, cachedGlArray!, cachedGlCount);
+                        hasCachedGlBatch = false;
+                    }
+                    canShareWithMainPass = false;
+                    DrawShadowLeafAsset(
+                        item.MeshAssetId,
+                        item.Position,
+                        item.Rotation,
+                        scaled,
+                        camera,
+                        meshes,
+                        shadow,
+                        item.MaterialId);
                 }
 
-                DrawShadowLeafAsset(
-                    item.MeshAssetId,
-                    item.Position,
-                    item.Rotation,
-                    item.Scale * scaleMul,
-                    camera,
-                    meshes,
-                    shadow,
-                    item.MaterialId);
+                if (hasCachedGlBatch)
+                {
+                    CommitCachedDynamicModelGlBatch(cachedGlKey, cachedGlArray!, cachedGlCount);
+                    hasCachedGlBatch = false;
+                }
+
+                if (usePersistentVbo)
+                {
+                    usePersistentVbo = UploadDynamicBatchesToPersistentVbo();
+                }
+
+                if (usePersistentVbo)
+                {
+                    Rl.rlDrawRenderBatchActive();
+                    for (int i = 0; i < _cubeBatches.Count; i++)
+                    {
+                        Batch cubeBatch = _cubeBatches[i];
+                        if (cubeBatch.Count > 0)
+                        {
+                            shadow.DrawMeshInstancedShadowFromVbo(_cubeMesh, _dynamicInstanceVboId, cubeBatch.VboStart, cubeBatch.Count);
+                        }
+                    }
+
+                    for (int i = 0; i < _sphereBatches.Count; i++)
+                    {
+                        Batch sphereBatch = _sphereBatches[i];
+                        if (sphereBatch.Count > 0)
+                        {
+                            shadow.DrawMeshInstancedShadowFromVbo(_sphereMesh, _dynamicInstanceVboId, sphereBatch.VboStart, sphereBatch.Count);
+                        }
+                    }
+
+                    for (int i = 0; i < _activeDynamicModelBatchKeys.Count; i++)
+                    {
+                        (int MeshAssetId, int MaterialId, uint ColorKey) key = _activeDynamicModelBatchKeys[i];
+                        ref ModelInstanceBatch modelBatch = ref CollectionsMarshal.GetValueRefOrNullRef(
+                            _dynamicModelBatches,
+                            key);
+                        if (Unsafe.IsNullRef(ref modelBatch) || modelBatch.Count <= 0)
+                        {
+                            continue;
+                        }
+
+                        if (!meshes.TryGetDescriptor(key.MeshAssetId, out MeshAssetDescriptor descriptor))
+                        {
+                            throw new InvalidOperationException(
+                                $"{nameof(RaylibPrimitiveRenderer)} cannot shadow unknown meshAssetId={key.MeshAssetId}.");
+                        }
+
+                        if (!TryGetOrLoadModel(key.MeshAssetId, in descriptor, out CachedModel cached))
+                        {
+                            WarnMissingModelSkipped(key.MeshAssetId, stableId: 0, "instanced dynamic model shadow batch");
+                            continue;
+                        }
+
+                        for (int meshIndex = 0; meshIndex < cached.Model.meshCount; meshIndex++)
+                        {
+                            shadow.DrawMeshInstancedShadowFromVbo(cached.Model.meshes[meshIndex], _dynamicInstanceVboId, modelBatch.VboStart, modelBatch.Count);
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < _cubeBatches.Count; i++)
+                    {
+                        Batch cubeBatch = _cubeBatches[i];
+                        if (cubeBatch.Count > 0)
+                        {
+                            DrawMeshInstancedShadow(_cubeMesh, cubeBatch.Transforms, cubeBatch.Count, shadow);
+                        }
+                    }
+
+                    for (int i = 0; i < _sphereBatches.Count; i++)
+                    {
+                        Batch sphereBatch = _sphereBatches[i];
+                        if (sphereBatch.Count > 0)
+                        {
+                            DrawMeshInstancedShadow(_sphereMesh, sphereBatch.Transforms, sphereBatch.Count, shadow);
+                        }
+                    }
+
+                    for (int i = 0; i < _activeDynamicModelBatchKeys.Count; i++)
+                    {
+                        (int MeshAssetId, int MaterialId, uint ColorKey) key = _activeDynamicModelBatchKeys[i];
+                        ref ModelInstanceBatch modelBatch = ref CollectionsMarshal.GetValueRefOrNullRef(
+                            _dynamicModelBatches,
+                            key);
+                        if (Unsafe.IsNullRef(ref modelBatch) || modelBatch.Count <= 0)
+                        {
+                            continue;
+                        }
+
+                        if (!meshes.TryGetDescriptor(key.MeshAssetId, out MeshAssetDescriptor descriptor))
+                        {
+                            throw new InvalidOperationException(
+                                $"{nameof(RaylibPrimitiveRenderer)} cannot shadow unknown meshAssetId={key.MeshAssetId}.");
+                        }
+
+                        if (!TryGetOrLoadModel(key.MeshAssetId, in descriptor, out CachedModel cached))
+                        {
+                            WarnMissingModelSkipped(key.MeshAssetId, stableId: 0, "instanced dynamic model shadow batch");
+                            continue;
+                        }
+
+                        for (int meshIndex = 0; meshIndex < cached.Model.meshCount; meshIndex++)
+                        {
+                            DrawMeshInstancedShadow(cached.Model.meshes[meshIndex], modelBatch, shadow);
+                        }
+                    }
+                }
+
+                if (canShareWithMainPass)
+                {
+                    _preparedDynamicFrameDraw = draw;
+                    _preparedDynamicFrameCount = span.Length;
+                    _preparedDynamicFrameScaleMul = scaleMul;
+                    _preparedDynamicMeshCount = preparedMeshCount;
+                    _preparedDynamicFrameValid = true;
+                    _preparedDynamicVboUploaded = usePersistentVbo && _dynamicInstanceVboId != 0;
+                }
+                else
+                {
+                    _preparedDynamicVboUploaded = false;
+                    ClearDynamicBatchesWithoutDrawing();
+                }
+            }
+            catch
+            {
+                InvalidatePreparedDynamicFrame();
+                throw;
             }
 
             DrawInstancedBatchLaneShadows(meshes, shadow, scaleMul);
@@ -1141,7 +1459,7 @@ namespace Ludots.Raylib.Render
                     item.MaterialId);
             }
 
-            FlushInstancedBatches();
+            FlushInstancedBatches(meshes);
         }
 
         private void SetReceiptSource(in PrimitiveDrawItem item)
@@ -1165,6 +1483,19 @@ namespace Ludots.Raylib.Render
                 descriptor.Type == MeshAssetType.ProceduralMesh && descriptor.ProceduralMeshData != null
                     ? descriptor.ProceduralMeshData.LocalBounds
                     : new ProceduralMeshBounds(Vector3.Zero, new Vector3(0.5f, 0.5f, 0.5f)));
+        }
+
+        private ProceduralMeshBounds ResolveDeferredReceiptBounds(int meshAssetId)
+        {
+            if (_deferredReceiptMeshes != null &&
+                _deferredReceiptMeshes.TryGetDescriptor(meshAssetId, out MeshAssetDescriptor descriptor) &&
+                descriptor.Type == MeshAssetType.ProceduralMesh &&
+                descriptor.ProceduralMeshData != null)
+            {
+                return descriptor.ProceduralMeshData.LocalBounds;
+            }
+
+            return new ProceduralMeshBounds(Vector3.Zero, new Vector3(0.5f, 0.5f, 0.5f));
         }
 
         internal bool ShouldSkipImmediateDraw(in PrimitiveDrawItem item, bool persistentStaticLanesActive)
@@ -1208,7 +1539,7 @@ namespace Ludots.Raylib.Render
                     item.MaterialId);
             }
 
-            FlushInstancedBatches();
+            FlushInstancedBatches(meshes);
         }
 
         private bool TryDrawTypedPresenterChild(
@@ -1307,10 +1638,7 @@ namespace Ludots.Raylib.Render
         private void SubmitPrimitive(PrimitiveMeshKind kind, Vector3 position, Quaternion rotation, Vector3 scale, Vector4 color, int materialId = 0)
         {
             uint key = RaylibInstancedMaterialPipeline.PackRgba(color);
-            var matrix = RaylibMatrix.FromSystemNumerics(
-                Matrix4x4.CreateScale(scale) *
-                Matrix4x4.CreateFromQuaternion(VisualMath.NormalizeOrIdentity(rotation)) *
-                Matrix4x4.CreateTranslation(position));
+            var matrix = CreateTrsMatrix(position, rotation, scale);
 
             if (kind == PrimitiveMeshKind.Cube)
             {
@@ -1325,6 +1653,969 @@ namespace Ludots.Raylib.Render
             }
 
             DrawPrimitive(kind, position, rotation, scale, color);
+        }
+
+        private void SubmitModel(
+            int meshAssetId,
+            Vector3 position,
+            Quaternion rotation,
+            Vector3 scale,
+            Vector4 color,
+            int materialId = 0)
+        {
+            RaylibMatrix matrix = CreateTrsMatrix(position, rotation, scale);
+            SubmitModelMatrix(meshAssetId, in matrix, color, materialId);
+        }
+
+        private void SubmitModelMatrix(
+            int meshAssetId,
+            in RaylibMatrix matrix,
+            Vector4 color,
+            int materialId)
+        {
+            uint colorKey = RaylibInstancedMaterialPipeline.PackRgba(color);
+            (int MeshAssetId, int MaterialId, uint ColorKey) key = (meshAssetId, materialId, colorKey);
+            ref ModelInstanceBatch batch = ref CollectionsMarshal.GetValueRefOrAddDefault(
+                _dynamicModelBatches,
+                key,
+                out bool exists);
+            if (!exists)
+            {
+                batch = _dynamicModelTransformPool.Count > 0
+                    ? ModelInstanceBatch.FromPooled(colorKey, _dynamicModelTransformPool.Pop())
+                    : new ModelInstanceBatch(colorKey);
+            }
+
+            if (batch.Count == 0)
+            {
+                _activeDynamicModelBatchKeys.Add(key);
+            }
+
+            batch.Revision = _dynamicModelBatchGeneration;
+            batch.Add(in matrix);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static RaylibMatrix CreateTrsMatrix(Vector3 position, Quaternion rotation, Vector3 scale)
+        {
+            float qx = rotation.X;
+            float qy = rotation.Y;
+            float qz = rotation.Z;
+            float qw = rotation.W;
+            float lenSq = (qx * qx) + (qy * qy) + (qz * qz) + (qw * qw);
+            if (lenSq > 1e-12f && MathF.Abs(lenSq - 1f) > 1e-5f)
+            {
+                float invLen = 1f / MathF.Sqrt(lenSq);
+                qx *= invLen;
+                qy *= invLen;
+                qz *= invLen;
+                qw *= invLen;
+            }
+            else if (lenSq <= 1e-12f)
+            {
+                qx = 0f;
+                qy = 0f;
+                qz = 0f;
+                qw = 1f;
+            }
+
+            float xx = qx * qx;
+            float yy = qy * qy;
+            float zz = qz * qz;
+            float xy = qx * qy;
+            float xz = qx * qz;
+            float yz = qy * qz;
+            float wx = qw * qx;
+            float wy = qw * qy;
+            float wz = qw * qz;
+
+            float sx = scale.X;
+            float sy = scale.Y;
+            float sz = scale.Z;
+
+            return new RaylibMatrix
+            {
+                m0 = (1f - (2f * (yy + zz))) * sx,
+                m1 = (2f * (xy + wz)) * sx,
+                m2 = (2f * (xz - wy)) * sx,
+                m3 = 0f,
+                m4 = (2f * (xy - wz)) * sy,
+                m5 = (1f - (2f * (xx + zz))) * sy,
+                m6 = (2f * (yz + wx)) * sy,
+                m7 = 0f,
+                m8 = (2f * (xz + wy)) * sz,
+                m9 = (2f * (yz - wx)) * sz,
+                m10 = (1f - (2f * (xx + yy))) * sz,
+                m11 = 0f,
+                m12 = position.X,
+                m13 = position.Y,
+                m14 = position.Z,
+                m15 = 1f,
+            };
+        }
+
+        private void AcquireCachedDynamicModelGlBatch(
+            (int MeshAssetId, int MaterialId, uint ColorKey) key,
+            out GlMat4[] glTransforms,
+            out int count)
+        {
+            ref ModelInstanceBatch batch = ref CollectionsMarshal.GetValueRefOrAddDefault(
+                _dynamicModelBatches,
+                key,
+                out bool exists);
+            if (!exists)
+            {
+                GlMat4[] pooledGl = _dynamicModelGlTransformPool.Count > 0
+                    ? _dynamicModelGlTransformPool.Pop()
+                    : new GlMat4[256];
+                batch = ModelInstanceBatch.FromGl(key.ColorKey, pooledGl);
+            }
+            else if (batch.GlTransforms == null)
+            {
+                batch.GlTransforms = _dynamicModelGlTransformPool.Count > 0
+                    ? _dynamicModelGlTransformPool.Pop()
+                    : new GlMat4[Math.Max(256, batch.Count * 2)];
+            }
+
+            if (batch.Count == 0)
+            {
+                _activeDynamicModelBatchKeys.Add(key);
+                batch.HasGlTransforms = true;
+            }
+            else if (!batch.HasGlTransforms)
+            {
+                if (batch.GlTransforms.Length < batch.Count)
+                {
+                    int next = Math.Max(256, batch.GlTransforms.Length * 2);
+                    while (next < batch.Count) next *= 2;
+                    batch.GlTransforms = new GlMat4[next];
+                }
+                PackRaylibMatricesToGl(batch.Transforms, batch.Count, batch.GlTransforms, 0);
+                batch.HasGlTransforms = true;
+            }
+
+            batch.Revision = _dynamicModelBatchGeneration;
+            glTransforms = batch.GlTransforms;
+            count = batch.Count;
+        }
+
+        private void CommitCachedDynamicModelGlBatch(
+            (int MeshAssetId, int MaterialId, uint ColorKey) key,
+            GlMat4[] glTransforms,
+            int count)
+        {
+            ref ModelInstanceBatch batch = ref CollectionsMarshal.GetValueRefOrNullRef(_dynamicModelBatches, key);
+            if (!Unsafe.IsNullRef(ref batch))
+            {
+                batch.GlTransforms = glTransforms;
+                batch.Count = count;
+                batch.HasGlTransforms = true;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static GlMat4 CreateGlTrsMatrix(Vector3 position, Quaternion rotation, Vector3 scale)
+        {
+            float qx = rotation.X;
+            float qy = rotation.Y;
+            float qz = rotation.Z;
+            float qw = rotation.W;
+            float lenSq = (qx * qx) + (qy * qy) + (qz * qz) + (qw * qw);
+            if (lenSq > 1e-12f && MathF.Abs(lenSq - 1f) > 1e-5f)
+            {
+                float invLen = 1f / MathF.Sqrt(lenSq);
+                qx *= invLen;
+                qy *= invLen;
+                qz *= invLen;
+                qw *= invLen;
+            }
+            else if (lenSq <= 1e-12f)
+            {
+                qx = 0f;
+                qy = 0f;
+                qz = 0f;
+                qw = 1f;
+            }
+
+            float xx = qx * qx;
+            float yy = qy * qy;
+            float zz = qz * qz;
+            float xy = qx * qy;
+            float xz = qx * qz;
+            float yz = qy * qz;
+            float wx = qw * qx;
+            float wy = qw * qy;
+            float wz = qw * qz;
+
+            float sx = scale.X;
+            float sy = scale.Y;
+            float sz = scale.Z;
+
+            return new GlMat4
+            {
+                c00 = (1f - (2f * (yy + zz))) * sx,
+                c01 = (2f * (xy + wz)) * sx,
+                c02 = (2f * (xz - wy)) * sx,
+                c03 = 0f,
+                c10 = (2f * (xy - wz)) * sy,
+                c11 = (1f - (2f * (xx + zz))) * sy,
+                c12 = (2f * (yz + wx)) * sy,
+                c13 = 0f,
+                c20 = (2f * (xz + wy)) * sz,
+                c21 = (2f * (yz - wx)) * sz,
+                c22 = (1f - (2f * (xx + yy))) * sz,
+                c23 = 0f,
+                c30 = position.X,
+                c31 = position.Y,
+                c32 = position.Z,
+                c33 = 1f,
+            };
+        }
+
+        private void InvalidatePreparedDynamicFrame()
+        {
+            if (!_preparedDynamicFrameValid && !_preparedDynamicVboUploaded && !_preparedParallelShadowActive)
+            {
+                return;
+            }
+
+            _preparedDynamicFrameValid = false;
+            _preparedDynamicVboUploaded = false;
+            _preparedParallelShadowActive = false;
+            _parallelShadowBatches.Clear();
+            _preparedDynamicFrameDraw = null;
+            _preparedDynamicFrameCount = 0;
+            _preparedDynamicMeshCount = 0;
+            ClearDynamicBatchesWithoutDrawing();
+        }
+
+        private unsafe bool TryDrawParallelHomogeneousModelShadows(
+            IPrimitiveDrawSnapshot draw,
+            ReadOnlySpan<PrimitiveDrawItem> span,
+            IRenderMeshAssets meshes,
+            RaylibDirectionalShadowMap shadow,
+            float scaleMul)
+        {
+            uint generation = ++_parallelShadowGeneration;
+            int workerCount = Math.Clamp(Environment.ProcessorCount / 4, 2, 8);
+            if (_parallelShadowWorkers.Length < workerCount)
+            {
+                var next = new ParallelShadowModelWorker[workerCount];
+                for (int i = 0; i < _parallelShadowWorkers.Length; i++) next[i] = _parallelShadowWorkers[i];
+                for (int i = _parallelShadowWorkers.Length; i < workerCount; i++) next[i] = new ParallelShadowModelWorker();
+                _parallelShadowWorkers = next;
+            }
+
+            int totalCount = span.Length;
+            int baseLen = totalCount / workerCount;
+            int rem = totalCount % workerCount;
+            fixed (PrimitiveDrawItem* pSpan = span)
+            {
+                PrimitiveDrawItem* basePtr = pSpan;
+                Parallel.For(0, workerCount, w =>
+                {
+                    int start = (w * baseLen) + Math.Min(w, rem);
+                    int len = baseLen + (w < rem ? 1 : 0);
+                    _parallelShadowWorkers[w].Build(basePtr, start, start + len, scaleMul, generation);
+                });
+            }
+
+            int totalInstances = 0;
+            for (int w = 0; w < workerCount; w++)
+            {
+                if (_parallelShadowWorkers[w].Incompatible)
+                {
+                    return false;
+                }
+                totalInstances += _parallelShadowWorkers[w].TotalCount;
+            }
+
+            if (totalInstances <= 0)
+            {
+                return false;
+            }
+
+            _parallelShadowKeys.Clear();
+            _parallelShadowKeyIndex.Clear();
+            for (int w = 0; w < workerCount; w++)
+            {
+                var worker = _parallelShadowWorkers[w];
+                for (int b = 0; b < worker.BucketCount; b++)
+                {
+                    ref readonly ParallelShadowBucket wb = ref worker.Buckets[b];
+                    if (wb.Count <= 0) continue;
+                    var key = (wb.MeshAssetId, wb.MaterialId, wb.ColorKey);
+                    if (!_parallelShadowKeyIndex.ContainsKey(key))
+                    {
+                        _parallelShadowKeyIndex[key] = _parallelShadowKeys.Count;
+                        _parallelShadowKeys.Add(key);
+                    }
+                }
+            }
+
+            _parallelShadowBatches.Clear();
+            for (int k = 0; k < _parallelShadowKeys.Count; k++)
+            {
+                var key = _parallelShadowKeys[k];
+                if (!meshes.TryGetDescriptor(key.MeshAssetId, out MeshAssetDescriptor descriptor))
+                {
+                    return false;
+                }
+
+                MaterialBlendMode blendMode = RaylibMaterialDrawState.ResolveBlendMode(
+                    _materials,
+                    key.MaterialId,
+                    MaterialBlendMode.Opaque,
+                    $"{nameof(RaylibPrimitiveRenderer)} shadow");
+                if (blendMode != MaterialBlendMode.Opaque || !RaylibMaterialDrawState.CastsShadow(blendMode))
+                {
+                    return false;
+                }
+
+                ParallelShadowGeometryKind kind;
+                if (descriptor.Type == MeshAssetType.Primitive && descriptor.PrimitiveKind == PrimitiveMeshKind.Cube)
+                {
+                    kind = ParallelShadowGeometryKind.Cube;
+                }
+                else if (descriptor.Type == MeshAssetType.Primitive && descriptor.PrimitiveKind == PrimitiveMeshKind.Sphere)
+                {
+                    kind = ParallelShadowGeometryKind.Sphere;
+                }
+                else if (descriptor.Type == MeshAssetType.Model)
+                {
+                    if (!TryGetOrLoadModel(key.MeshAssetId, in descriptor, out _))
+                    {
+                        return false;
+                    }
+                    kind = ParallelShadowGeometryKind.Model;
+                }
+                else
+                {
+                    return false;
+                }
+
+                _parallelShadowBatches.Add(new ParallelShadowBatchEntry
+                {
+                    MeshAssetId = key.MeshAssetId,
+                    MaterialId = key.MaterialId,
+                    ColorKey = key.ColorKey,
+                    Kind = kind,
+                });
+            }
+
+            if (_dynamicInstanceVboId == 0)
+            {
+                uint id = 0;
+                Gl43.GenBuffers(1, &id);
+                _dynamicInstanceVboId = id;
+            }
+
+            if (_dynamicInstanceVboId == 0)
+            {
+                return false;
+            }
+
+            while (Gl43.GetError() != 0)
+            {
+            }
+
+            Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, _dynamicInstanceVboId);
+            if (_dynamicInstanceVboCapacity < totalInstances)
+            {
+                int nextCap = Math.Max(4096, _dynamicInstanceVboCapacity * 2);
+                while (nextCap < totalInstances) nextCap *= 2;
+                _dynamicInstanceVboCapacity = nextCap;
+            }
+            Gl43.BufferData(Gl43.GL_ARRAY_BUFFER, (nint)_dynamicInstanceVboCapacity * 64, IntPtr.Zero, Gl43.GL_STREAM_DRAW);
+            if (Gl43.GetError() != 0)
+            {
+                Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, 0);
+                _dynamicInstanceVboCapacity = 0;
+                return false;
+            }
+
+            int cursor = 0;
+            for (int k = 0; k < _parallelShadowBatches.Count; k++)
+            {
+                ParallelShadowBatchEntry entry = _parallelShadowBatches[k];
+                int batchStart = cursor;
+                int batchCount = 0;
+                for (int w = 0; w < workerCount; w++)
+                {
+                    var worker = _parallelShadowWorkers[w];
+                    int bi = worker.FindBucket(entry.MeshAssetId, entry.MaterialId, entry.ColorKey);
+                    if (bi < 0) continue;
+                    ref ParallelShadowBucket bucket = ref worker.Buckets[bi];
+                    if (bucket.Count <= 0) continue;
+                    fixed (GlMat4* pGl = bucket.Matrices)
+                    {
+                        Gl43.BufferSubData(Gl43.GL_ARRAY_BUFFER, (nint)cursor * 64, (nint)bucket.Count * 64, (IntPtr)pGl);
+                    }
+                    cursor += bucket.Count;
+                    batchCount += bucket.Count;
+                }
+
+                entry.VboStart = batchStart;
+                entry.Count = batchCount;
+                _parallelShadowBatches[k] = entry;
+            }
+            Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, 0);
+            if (Gl43.GetError() != 0)
+            {
+                return false;
+            }
+
+            Rl.rlDrawRenderBatchActive();
+            for (int i = 0; i < _parallelShadowBatches.Count; i++)
+            {
+                ParallelShadowBatchEntry batch = _parallelShadowBatches[i];
+                if (batch.Count <= 0) continue;
+                if (batch.Kind == ParallelShadowGeometryKind.Cube)
+                {
+                    shadow.DrawMeshInstancedShadowFromVbo(_cubeMesh, _dynamicInstanceVboId, batch.VboStart, batch.Count);
+                }
+                else if (batch.Kind == ParallelShadowGeometryKind.Sphere)
+                {
+                    shadow.DrawMeshInstancedShadowFromVbo(_sphereMesh, _dynamicInstanceVboId, batch.VboStart, batch.Count);
+                }
+                else
+                {
+                    meshes.TryGetDescriptor(batch.MeshAssetId, out MeshAssetDescriptor desc);
+                    if (TryGetOrLoadModel(batch.MeshAssetId, in desc, out CachedModel cached))
+                    {
+                        for (int meshIndex = 0; meshIndex < cached.Model.meshCount; meshIndex++)
+                        {
+                            shadow.DrawMeshInstancedShadowFromVbo(cached.Model.meshes[meshIndex], _dynamicInstanceVboId, batch.VboStart, batch.Count);
+                        }
+                    }
+                }
+            }
+
+            _preparedDynamicFrameDraw = draw;
+            _preparedDynamicFrameCount = span.Length;
+            _preparedDynamicFrameScaleMul = scaleMul;
+            _preparedDynamicMeshCount = totalInstances;
+            _preparedDynamicFrameValid = true;
+            _preparedDynamicVboUploaded = true;
+            _preparedParallelShadowActive = true;
+            return true;
+        }
+
+        private void FlushPreparedParallelShadowBatches(IRenderMeshAssets meshes)
+        {
+            try
+            {
+                if (!_preparedParallelShadowActive || _parallelShadowBatches.Count == 0 || _dynamicInstanceVboId == 0)
+                {
+                    return;
+                }
+
+                Rl.rlDrawRenderBatchActive();
+                EnsureFrameLightingAppliedForInstancing();
+                int totalInstances = 0;
+                int batches = 0;
+                for (int i = 0; i < _parallelShadowBatches.Count; i++)
+                {
+                    ParallelShadowBatchEntry batch = _parallelShadowBatches[i];
+                    if (batch.Count <= 0) continue;
+                    if (batch.Kind == ParallelShadowGeometryKind.Cube)
+                    {
+                        RaylibLaneShader lane = ResolveInstancingLaneShader(batch.MaterialId);
+                        _material.shader = lane.Shader;
+                        SetTintUniform(lane, batch.ColorKey);
+                        lane.SetColDiffuse(Vector4.One);
+                        _materialPipeline.ApplyHostMaterialMaps(ref _material, batch.MaterialId, lane.Shader, in lane.PbrLocs);
+                        BindFrameShadow(ref _material);
+                        DrawMeshInstancedFromPersistentVbo(_cubeMesh, in _material, batch.VboStart, batch.Count);
+                        totalInstances += batch.Count;
+                        batches++;
+                    }
+                    else if (batch.Kind == ParallelShadowGeometryKind.Sphere)
+                    {
+                        RaylibLaneShader lane = ResolveInstancingLaneShader(batch.MaterialId);
+                        _material.shader = lane.Shader;
+                        SetTintUniform(lane, batch.ColorKey);
+                        lane.SetColDiffuse(Vector4.One);
+                        _materialPipeline.ApplyHostMaterialMaps(ref _material, batch.MaterialId, lane.Shader, in lane.PbrLocs);
+                        BindFrameShadow(ref _material);
+                        DrawMeshInstancedFromPersistentVbo(_sphereMesh, in _material, batch.VboStart, batch.Count);
+                        totalInstances += batch.Count;
+                        batches++;
+                    }
+                    else
+                    {
+                        if (!meshes.TryGetDescriptor(batch.MeshAssetId, out MeshAssetDescriptor descriptor))
+                        {
+                            throw new InvalidOperationException(
+                                $"{nameof(RaylibPrimitiveRenderer)} cannot draw unknown meshAssetId={batch.MeshAssetId}.");
+                        }
+
+                        if (!TryGetOrLoadModel(batch.MeshAssetId, in descriptor, out CachedModel cached))
+                        {
+                            WarnMissingModelSkipped(batch.MeshAssetId, stableId: 0, "parallel dynamic instanced model batch");
+                            continue;
+                        }
+
+                        var proxyBatch = ModelInstanceBatch.FromGl(batch.ColorKey, Array.Empty<GlMat4>());
+                        proxyBatch.Count = batch.Count;
+                        proxyBatch.VboStart = batch.VboStart;
+                        int drawCalls = DrawModelInstanceBatchFromPersistentVbo(
+                            cached.Model,
+                            proxyBatch,
+                            batch.ColorKey,
+                            batch.MaterialId);
+                        totalInstances += batch.Count;
+                        batches += drawCalls;
+                    }
+                }
+
+                LastInstancedInstances += totalInstances;
+                LastInstancedBatches += batches;
+            }
+            finally
+            {
+                _preparedParallelShadowActive = false;
+                _preparedDynamicVboUploaded = false;
+                _parallelShadowBatches.Clear();
+            }
+        }
+
+        private enum ParallelShadowGeometryKind : byte
+        {
+            Cube = 0,
+            Sphere = 1,
+            Model = 2,
+        }
+
+        private struct ParallelShadowBatchEntry
+        {
+            public int MeshAssetId;
+            public int MaterialId;
+            public uint ColorKey;
+            public ParallelShadowGeometryKind Kind;
+            public int VboStart;
+            public int Count;
+        }
+
+        private struct ParallelShadowBucket
+        {
+            public int MeshAssetId;
+            public int MaterialId;
+            public uint ColorKey;
+            public GlMat4[] Matrices;
+            public int Count;
+            public uint LastUsedGeneration;
+        }
+
+        private sealed class ParallelShadowModelWorker
+        {
+            private const int MaxBucketsPerWorker = 256;
+            private const uint IdleBucketEvictGenerations = 60;
+            private const int InitialBucketCapacity = 64;
+
+            public ParallelShadowBucket[] Buckets = new ParallelShadowBucket[16];
+            public int BucketCount;
+            public int TotalCount;
+            public bool Incompatible;
+
+            public unsafe void Build(
+                PrimitiveDrawItem* items,
+                int start,
+                int end,
+                float scaleMul,
+                uint generation)
+            {
+                Incompatible = false;
+                TotalCount = 0;
+                int writeIndex = 0;
+                for (int b = 0; b < BucketCount; b++)
+                {
+                    if (generation - Buckets[b].LastUsedGeneration > IdleBucketEvictGenerations)
+                    {
+                        continue;
+                    }
+
+                    if (writeIndex != b)
+                    {
+                        Buckets[writeIndex] = Buckets[b];
+                    }
+                    Buckets[writeIndex].Count = 0;
+                    writeIndex++;
+                }
+                for (int clearIndex = writeIndex; clearIndex < BucketCount; clearIndex++)
+                {
+                    Buckets[clearIndex] = default;
+                }
+                BucketCount = writeIndex;
+
+                int lastBucket = -1;
+                int lastMeshId = int.MinValue;
+                int lastMaterialId = int.MinValue;
+                uint lastColorKey = 0;
+                int count = 0;
+                for (int i = start; i < end; i++)
+                {
+                    ref readonly PrimitiveDrawItem item = ref items[i];
+                    if (item.Visibility != VisualVisibility.Visible)
+                    {
+                        continue;
+                    }
+
+                    if (item.AssetKind != AssetKind.Mesh ||
+                        item.Mobility != VisualMobility.Movable ||
+                        item.RenderPath.IsSkinnedLane() ||
+                        item.RenderPath.IsSurfaceLane() ||
+                        item.Color.W < 0.999f)
+                    {
+                        Incompatible = true;
+                        return;
+                    }
+
+                    uint colorKey = RaylibInstancedMaterialPipeline.PackRgba(item.Color);
+                    int bi = (lastBucket >= 0 &&
+                              item.MeshAssetId == lastMeshId &&
+                              item.MaterialId == lastMaterialId &&
+                              colorKey == lastColorKey)
+                        ? lastBucket
+                        : FindOrCreateBucket(item.MeshAssetId, item.MaterialId, colorKey, generation);
+                    if (bi < 0)
+                    {
+                        Incompatible = true;
+                        return;
+                    }
+                    lastBucket = bi;
+                    lastMeshId = item.MeshAssetId;
+                    lastMaterialId = item.MaterialId;
+                    lastColorKey = colorKey;
+                    ref ParallelShadowBucket bucket = ref Buckets[bi];
+                    bucket.LastUsedGeneration = generation;
+                    if (bucket.Count >= bucket.Matrices.Length)
+                    {
+                        Array.Resize(ref bucket.Matrices, bucket.Matrices.Length * 2);
+                    }
+
+                    bucket.Matrices[bucket.Count++] = CreateGlTrsMatrix(item.Position, item.Rotation, item.Scale * scaleMul);
+                    count++;
+                }
+
+                TotalCount = count;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int FindBucket(int meshAssetId, int materialId, uint colorKey)
+            {
+                for (int i = 0; i < BucketCount; i++)
+                {
+                    ref readonly ParallelShadowBucket b = ref Buckets[i];
+                    if (b.MeshAssetId == meshAssetId && b.MaterialId == materialId && b.ColorKey == colorKey)
+                    {
+                        return i;
+                    }
+                }
+                return -1;
+            }
+
+            private int FindOrCreateBucket(int meshAssetId, int materialId, uint colorKey, uint generation)
+            {
+                int existing = FindBucket(meshAssetId, materialId, colorKey);
+                if (existing >= 0) return existing;
+                if (BucketCount >= MaxBucketsPerWorker)
+                {
+                    return -1;
+                }
+                if (BucketCount >= Buckets.Length)
+                {
+                    Array.Resize(ref Buckets, Math.Min(MaxBucketsPerWorker, Buckets.Length * 2));
+                }
+                int idx = BucketCount++;
+                Buckets[idx] = new ParallelShadowBucket
+                {
+                    MeshAssetId = meshAssetId,
+                    MaterialId = materialId,
+                    ColorKey = colorKey,
+                    Matrices = new GlMat4[InitialBucketCapacity],
+                    Count = 0,
+                    LastUsedGeneration = generation,
+                };
+                return idx;
+            }
+        }
+
+        private bool UploadDynamicBatchesToPersistentVbo()
+        {
+            int total = 0;
+            int stagingTotal = 0;
+            for (int i = 0; i < _cubeBatches.Count; i++)
+            {
+                total += _cubeBatches[i].Count;
+                stagingTotal += _cubeBatches[i].Count;
+            }
+            for (int i = 0; i < _sphereBatches.Count; i++)
+            {
+                total += _sphereBatches[i].Count;
+                stagingTotal += _sphereBatches[i].Count;
+            }
+            for (int i = 0; i < _activeDynamicModelBatchKeys.Count; i++)
+            {
+                ref ModelInstanceBatch mb = ref CollectionsMarshal.GetValueRefOrNullRef(_dynamicModelBatches, _activeDynamicModelBatchKeys[i]);
+                if (!Unsafe.IsNullRef(ref mb) && mb.Count > 0)
+                {
+                    total += mb.Count;
+                    if (!mb.HasGlTransforms)
+                    {
+                        stagingTotal += mb.Count;
+                    }
+                }
+            }
+
+            if (total <= 0)
+            {
+                return false;
+            }
+
+            if (stagingTotal > 0 && _dynamicInstanceStaging.Length < stagingTotal)
+            {
+                int next = Math.Max(4096, _dynamicInstanceStaging.Length * 2);
+                while (next < stagingTotal) next *= 2;
+                _dynamicInstanceStaging = new GlMat4[next];
+            }
+
+            if (_dynamicInstanceVboId == 0)
+            {
+                uint id = 0;
+                Gl43.GenBuffers(1, &id);
+                _dynamicInstanceVboId = id;
+            }
+
+            if (_dynamicInstanceVboId == 0)
+            {
+                return false;
+            }
+
+            while (Gl43.GetError() != 0)
+            {
+            }
+
+            Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, _dynamicInstanceVboId);
+            if (_dynamicInstanceVboCapacity < total)
+            {
+                int nextCap = Math.Max(4096, _dynamicInstanceVboCapacity * 2);
+                while (nextCap < total) nextCap *= 2;
+                _dynamicInstanceVboCapacity = nextCap;
+                Gl43.BufferData(Gl43.GL_ARRAY_BUFFER, (nint)_dynamicInstanceVboCapacity * 64, IntPtr.Zero, Gl43.GL_STREAM_DRAW);
+            }
+            else
+            {
+                // Orphan previous buffer storage to avoid GPU stall when shadow/main overlap with previous frame.
+                Gl43.BufferData(Gl43.GL_ARRAY_BUFFER, (nint)_dynamicInstanceVboCapacity * 64, IntPtr.Zero, Gl43.GL_STREAM_DRAW);
+            }
+            if (Gl43.GetError() != 0)
+            {
+                Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, 0);
+                _dynamicInstanceVboCapacity = 0;
+                return false;
+            }
+
+            int cursor = 0;
+            int stagingCursor = 0;
+            GlMat4[] staging = _dynamicInstanceStaging;
+            for (int i = 0; i < _cubeBatches.Count; i++)
+            {
+                Batch b = _cubeBatches[i];
+                if (b.Count <= 0) continue;
+                b.VboStart = cursor;
+                PackRaylibMatricesToGl(b.Transforms, b.Count, staging, stagingCursor);
+                stagingCursor += b.Count;
+                cursor += b.Count;
+                _cubeBatches[i] = b;
+            }
+
+            for (int i = 0; i < _sphereBatches.Count; i++)
+            {
+                Batch b = _sphereBatches[i];
+                if (b.Count <= 0) continue;
+                b.VboStart = cursor;
+                PackRaylibMatricesToGl(b.Transforms, b.Count, staging, stagingCursor);
+                stagingCursor += b.Count;
+                cursor += b.Count;
+                _sphereBatches[i] = b;
+            }
+
+            if (stagingCursor > 0)
+            {
+                fixed (GlMat4* pStaging = staging)
+                {
+                    Gl43.BufferSubData(Gl43.GL_ARRAY_BUFFER, IntPtr.Zero, (nint)stagingCursor * 64, (IntPtr)pStaging);
+                }
+            }
+
+            for (int i = 0; i < _activeDynamicModelBatchKeys.Count; i++)
+            {
+                ref ModelInstanceBatch mb = ref CollectionsMarshal.GetValueRefOrNullRef(_dynamicModelBatches, _activeDynamicModelBatchKeys[i]);
+                if (Unsafe.IsNullRef(ref mb) || mb.Count <= 0) continue;
+                mb.VboStart = cursor;
+                if (mb.HasGlTransforms && mb.GlTransforms != null)
+                {
+                    fixed (GlMat4* pGl = mb.GlTransforms)
+                    {
+                        Gl43.BufferSubData(Gl43.GL_ARRAY_BUFFER, (nint)cursor * 64, (nint)mb.Count * 64, (IntPtr)pGl);
+                    }
+                }
+                else
+                {
+                    PackRaylibMatricesToGl(mb.Transforms, mb.Count, staging, 0);
+                    fixed (GlMat4* pStaging = staging)
+                    {
+                        Gl43.BufferSubData(Gl43.GL_ARRAY_BUFFER, (nint)cursor * 64, (nint)mb.Count * 64, (IntPtr)pStaging);
+                    }
+                }
+                cursor += mb.Count;
+            }
+
+            Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, 0);
+            return Gl43.GetError() == 0;
+        }
+
+        private static void PackRaylibMatricesToGl(RaylibMatrix[] src, int count, GlMat4[] dst, int dstOffset)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                ref readonly RaylibMatrix m = ref src[i];
+                dst[dstOffset + i] = new GlMat4
+                {
+                    c00 = m.m0, c01 = m.m1, c02 = m.m2, c03 = m.m3,
+                    c10 = m.m4, c11 = m.m5, c12 = m.m6, c13 = m.m7,
+                    c20 = m.m8, c21 = m.m9, c22 = m.m10, c23 = m.m11,
+                    c30 = m.m12, c31 = m.m13, c32 = m.m14, c33 = m.m15,
+                };
+            }
+        }
+
+        private void DrawMeshInstancedFromPersistentVbo(Mesh mesh, in Material material, int startInstance, int count)
+        {
+            if (mesh.vaoId == 0 || count <= 0 || _dynamicInstanceVboId == 0 || material.shader.locs == null)
+            {
+                return;
+            }
+
+            int locInstance = material.shader.locs[(int)Rl.ShaderLocationIndex.SHADER_LOC_MATRIX_MODEL];
+            if (locInstance < 0)
+            {
+                return;
+            }
+
+            Gl43.UseProgram(material.shader.id);
+            bool blendWasEnabled = Gl43.DisableBlendForOpaqueDraw();
+            Rl.SetShaderValueMatrix(
+                material.shader,
+                material.shader.locs[(int)Rl.ShaderLocationIndex.SHADER_LOC_MATRIX_MVP],
+                RaylibNativeResources.ComputeDrawMvp());
+            BindMaterialTextureSlotsForPersistentVbo(in material);
+            Gl43.BindVertexArray(mesh.vaoId);
+            if (mesh.colors == null)
+            {
+                int locColor = material.shader.locs[(int)Rl.ShaderLocationIndex.SHADER_LOC_VERTEX_COLOR];
+                if (locColor >= 0)
+                {
+                    Gl43.VertexAttrib4f((uint)locColor, 1f, 1f, 1f, 1f);
+                }
+            }
+
+            Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, _dynamicInstanceVboId);
+            nint baseOffset = (nint)startInstance * 64;
+            for (int col = 0; col < 4; col++)
+            {
+                uint attrib = (uint)(locInstance + col);
+                Gl43.EnableVertexAttribArray(attrib);
+                Gl43.VertexAttribPointer(attrib, 4, Gl43.GL_FLOAT, false, 64, baseOffset + (col * 16));
+                Gl43.VertexAttribDivisor(attrib, 1);
+            }
+
+            if (mesh.indices != null)
+            {
+                int indexCount = checked(mesh.triangleCount * 3);
+                Gl43.DrawElementsInstanced(Gl43.GL_TRIANGLES, indexCount, Gl43.GL_UNSIGNED_SHORT, IntPtr.Zero, count);
+            }
+            else
+            {
+                Gl43.DrawArraysInstanced(Gl43.GL_TRIANGLES, 0, mesh.vertexCount, count);
+            }
+
+            for (int col = 0; col < 4; col++)
+            {
+                uint attrib = (uint)(locInstance + col);
+                Gl43.VertexAttribDivisor(attrib, 0);
+                Gl43.DisableVertexAttribArray(attrib);
+            }
+
+            Gl43.BindBuffer(Gl43.GL_ARRAY_BUFFER, 0);
+            Gl43.BindVertexArray(0);
+            Gl43.UseProgram(0);
+            Gl43.RestoreBlend(blendWasEnabled);
+        }
+
+        private static void BindMaterialTextureSlotsForPersistentVbo(in Material material)
+        {
+            if (material.maps == null || material.shader.locs == null)
+            {
+                return;
+            }
+
+            const int MaxMaterialMaps = 12;
+            for (int slot = 0; slot < MaxMaterialMaps; slot++)
+            {
+                Texture2D texture = material.maps[slot].texture;
+                if (texture.id == 0)
+                {
+                    continue;
+                }
+
+                int loc = material.shader.locs[(int)Rl.ShaderLocationIndex.SHADER_LOC_MAP_ALBEDO + slot];
+                if (loc < 0)
+                {
+                    continue;
+                }
+
+                bool cubemap = slot == (int)Rl.MaterialMapIndex.MATERIAL_MAP_IRRADIANCE
+                            || slot == (int)Rl.MaterialMapIndex.MATERIAL_MAP_PREFILTER
+                            || slot == (int)Rl.MaterialMapIndex.MATERIAL_MAP_CUBEMAP;
+                Gl43.ActiveTexture(Gl43.GL_TEXTURE0 + (uint)slot);
+                Gl43.BindTexture(cubemap ? Gl43.GL_TEXTURE_CUBE_MAP : Gl43.GL_TEXTURE_2D, texture.id);
+                Gl43.Uniform1i(loc, slot);
+            }
+
+            Gl43.ActiveTexture(Gl43.GL_TEXTURE0);
+        }
+
+        private void ClearDynamicBatchesWithoutDrawing()
+        {
+            for (int i = 0; i < _cubeBatches.Count; i++)
+            {
+                Batch b = _cubeBatches[i];
+                b.Count = 0;
+                _cubeBatches[i] = b;
+            }
+
+            for (int i = 0; i < _sphereBatches.Count; i++)
+            {
+                Batch b = _sphereBatches[i];
+                b.Count = 0;
+                _sphereBatches[i] = b;
+            }
+
+            for (int i = 0; i < _activeDynamicModelBatchKeys.Count; i++)
+            {
+                ref ModelInstanceBatch batch = ref CollectionsMarshal.GetValueRefOrNullRef(
+                    _dynamicModelBatches,
+                    _activeDynamicModelBatchKeys[i]);
+                if (!Unsafe.IsNullRef(ref batch))
+                {
+                    batch.Count = 0;
+                    batch.HasGlTransforms = false;
+                }
+            }
+
+            _activeDynamicModelBatchKeys.Clear();
         }
 
         private bool TryDrawPrototypeSkinned(in PrimitiveDrawItem item, IRenderMeshAssets meshes, float scaleMul)
@@ -1513,7 +2804,20 @@ namespace Ludots.Raylib.Render
 
                     RecordSubmittedLeaf(in descriptor, position, rotation, scale);
 
-                    DrawModel(meshAssetId, descriptor, position, rotation, scale, color, materialId);
+                    if (instancedPrimitives &&
+                        color.W >= 0.999f &&
+                        RaylibMaterialDrawState.ResolveBlendMode(
+                            _materials,
+                            materialId,
+                            MaterialBlendMode.Opaque,
+                            $"{nameof(RaylibPrimitiveRenderer)} dynamic model") == MaterialBlendMode.Opaque)
+                    {
+                        SubmitModel(meshAssetId, position, rotation, scale, color, materialId);
+                    }
+                    else
+                    {
+                        DrawModel(meshAssetId, descriptor, position, rotation, scale, color, materialId);
+                    }
                     return;
                 case MeshAssetType.Billboard:
                     if (countAsMesh)
@@ -2743,7 +4047,7 @@ namespace Ludots.Raylib.Render
                 SubmitPrimitive(kind, item.Position, item.Rotation, item.Scale, item.Color, item.MaterialId);
             }
 
-            FlushInstancedBatches();
+            FlushInstancedBatches(meshes);
         }
 
         public void ResetInstancedStats()
@@ -2813,7 +4117,7 @@ namespace Ludots.Raylib.Render
                 }
             }
 
-            FlushInstancedBatches();
+            FlushInstancedBatches(meshes);
         }
 
         public void DrawInstancedBucketShadow(
@@ -3048,27 +4352,7 @@ namespace Ludots.Raylib.Render
                 _frameFrustumPlanes = new Vector4[4];
             }
 
-            float aspect = MathF.Max(0.001f, Rl.GetScreenWidth() / (float)Math.Max(1, Rl.GetScreenHeight()));
-            Matrix4x4 view = Matrix4x4.CreateLookAt(camera.position, camera.target, camera.up);
-            Matrix4x4 proj = camera.projection == CameraProjection.CAMERA_ORTHOGRAPHIC
-                ? Matrix4x4.CreateOrthographic(camera.fovy * aspect, camera.fovy, 0.05f, 100000f)
-                : Matrix4x4.CreatePerspectiveFieldOfView(
-                    camera.fovy * MathF.PI / 180f,
-                    aspect,
-                    0.05f,
-                    100000f);
-            Matrix4x4 p = view * proj;
-            _frameFrustumPlanes[0] = NormalizePlane(new Vector4(p.M11 + p.M14, p.M21 + p.M24, p.M31 + p.M34, p.M41 + p.M44));
-            _frameFrustumPlanes[1] = NormalizePlane(new Vector4(p.M11 - p.M14, p.M21 - p.M24, p.M31 - p.M34, p.M41 - p.M44));
-            _frameFrustumPlanes[2] = NormalizePlane(new Vector4(p.M12 + p.M14, p.M22 + p.M24, p.M32 + p.M34, p.M42 + p.M44));
-            _frameFrustumPlanes[3] = NormalizePlane(new Vector4(p.M12 - p.M14, p.M22 - p.M24, p.M32 - p.M34, p.M42 - p.M44));
-            _frameFrustumValid = true;
-        }
-
-        private static Vector4 NormalizePlane(Vector4 plane)
-        {
-            float length = MathF.Sqrt(Vector4.Dot(plane, plane));
-            return length > 1e-9f ? plane / length : plane;
+            _frameFrustumValid = RaylibWorldOverlayRenderer.TryBuildSideFrustumPlanes(in camera, _frameFrustumPlanes);
         }
 
         private static float InstanceRadiusMeters(in RaylibMatrix matrix, float localRadiusMeters)
@@ -3401,16 +4685,59 @@ namespace Ludots.Raylib.Render
 
         private void DrawMeshInstancedShadow(Mesh mesh, ModelInstanceBatch batch, RaylibDirectionalShadowMap shadow)
         {
-            if (mesh.vertexCount <= 0 || batch.Count <= 0)
+            if (batch.Count <= 0)
             {
                 return;
             }
 
-            fixed (RaylibMatrix* transforms = batch.Transforms)
+            RaylibMatrix[] transforms = ResolveRaylibTransforms(in batch);
+            DrawMeshInstancedShadow(mesh, transforms, batch.Count, shadow);
+        }
+
+        private RaylibMatrix[] ResolveRaylibTransforms(in ModelInstanceBatch batch)
+        {
+            if (batch.HasGlTransforms && batch.GlTransforms != null)
             {
-                for (int offset = 0; offset < batch.Count; offset += _maxModelInstancesPerDraw)
+                if (_shadowFallbackTransforms.Length < batch.Count)
                 {
-                    int chunkCount = Math.Min(_maxModelInstancesPerDraw, batch.Count - offset);
+                    int next = Math.Max(256, _shadowFallbackTransforms.Length * 2);
+                    while (next < batch.Count) next *= 2;
+                    _shadowFallbackTransforms = new RaylibMatrix[next];
+                }
+
+                UnpackGlMatricesToRaylib(batch.GlTransforms, batch.Count, _shadowFallbackTransforms);
+                return _shadowFallbackTransforms;
+            }
+
+            return batch.Transforms;
+        }
+        private static void UnpackGlMatricesToRaylib(GlMat4[] src, int count, RaylibMatrix[] dst)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                ref readonly GlMat4 g = ref src[i];
+                dst[i] = new RaylibMatrix
+                {
+                    m0 = g.c00, m1 = g.c01, m2 = g.c02, m3 = g.c03,
+                    m4 = g.c10, m5 = g.c11, m6 = g.c12, m7 = g.c13,
+                    m8 = g.c20, m9 = g.c21, m10 = g.c22, m11 = g.c23,
+                    m12 = g.c30, m13 = g.c31, m14 = g.c32, m15 = g.c33,
+                };
+            }
+        }
+
+        private void DrawMeshInstancedShadow(Mesh mesh, RaylibMatrix[] sourceTransforms, int count, RaylibDirectionalShadowMap shadow)
+        {
+            if (mesh.vertexCount <= 0 || count <= 0 || sourceTransforms == null || sourceTransforms.Length < count)
+            {
+                return;
+            }
+
+            fixed (RaylibMatrix* transforms = sourceTransforms)
+            {
+                for (int offset = 0; offset < count; offset += _maxModelInstancesPerDraw)
+                {
+                    int chunkCount = Math.Min(_maxModelInstancesPerDraw, count - offset);
                     shadow.DrawMeshInstancedShadow(mesh, transforms + offset, chunkCount);
                 }
             }
@@ -3473,9 +4800,19 @@ namespace Ludots.Raylib.Render
             long drawStart = Stopwatch.GetTimestamp();
             RaylibInstancedMaterialPipeline.RestoreOpaqueModelState();
             RaylibLaneShader lane = ResolveInstancingLaneShader(materialId);
+            if (batch.HasGlTransforms && batch.GlTransforms != null)
+            {
+                batch.Transforms = ResolveRaylibTransforms(in batch);
+                batch.HasGlTransforms = false;
+            }
             (RaylibMatrix[] buffer, int count) = cullLocalRadiusMeters > 0f
                 ? CompactVisibleInstances(batch, cullLocalRadiusMeters)
                 : (batch.Transforms, batch.Count);
+            if (count <= 0 || buffer == null || buffer.Length < count)
+            {
+                return 0;
+            }
+
             fixed (RaylibMatrix* transforms = buffer)
             {
                 for (int meshIndex = 0; meshIndex < model.meshCount; meshIndex++)
@@ -3576,19 +4913,177 @@ namespace Ludots.Raylib.Render
             batches.Add(nb);
         }
 
-        private void FlushInstancedBatches()
+        private void FlushInstancedBatches(IRenderMeshAssets? meshes = null)
         {
             int totalInstances = 0;
             int batches = 0;
+            bool useUploadedVbo = _preparedDynamicVboUploaded && _dynamicInstanceVboId != 0;
+            if (useUploadedVbo)
+            {
+                Rl.rlDrawRenderBatchActive();
+            }
+            else if (_cubeBatches.Count > 0 || _sphereBatches.Count > 0 || _activeDynamicModelBatchKeys.Count > 0)
+            {
+                if (!Gl43.Initialized)
+                {
+                    Gl43.Initialize();
+                }
+                useUploadedVbo = UploadDynamicBatchesToPersistentVbo();
+                if (useUploadedVbo)
+                {
+                    Rl.rlDrawRenderBatchActive();
+                }
+            }
 
-            FlushMeshBatches(_cubeBatches, ref totalInstances, ref batches, ref _cubeMesh);
-            FlushMeshBatches(_sphereBatches, ref totalInstances, ref batches, ref _sphereMesh);
+            try
+            {
+                FlushMeshBatches(_cubeBatches, ref totalInstances, ref batches, ref _cubeMesh, useUploadedVbo);
+                FlushMeshBatches(_sphereBatches, ref totalInstances, ref batches, ref _sphereMesh, useUploadedVbo);
+                FlushDynamicModelBatches(meshes, ref totalInstances, ref batches, useUploadedVbo);
+            }
+            finally
+            {
+                _preparedDynamicVboUploaded = false;
+            }
 
             LastInstancedInstances += totalInstances;
             LastInstancedBatches += batches;
         }
 
-        private void FlushMeshBatches(List<Batch> batches, ref int totalInstances, ref int batchCount, ref Mesh mesh)
+        private void FlushDynamicModelBatches(IRenderMeshAssets? meshes, ref int totalInstances, ref int batches, bool useUploadedVbo)
+        {
+            if (_activeDynamicModelBatchKeys.Count == 0)
+            {
+                return;
+            }
+
+            int activeKeyCount = _activeDynamicModelBatchKeys.Count;
+            int currentGeneration = _dynamicModelBatchGeneration;
+            try
+            {
+                if (meshes == null)
+                {
+                    throw new InvalidOperationException(
+                        $"{nameof(RaylibPrimitiveRenderer)} requires {nameof(IRenderMeshAssets)} to flush dynamic model batches.");
+                }
+
+                for (int i = 0; i < _activeDynamicModelBatchKeys.Count; i++)
+                {
+                    (int MeshAssetId, int MaterialId, uint ColorKey) key = _activeDynamicModelBatchKeys[i];
+                    ref ModelInstanceBatch batch = ref CollectionsMarshal.GetValueRefOrNullRef(_dynamicModelBatches, key);
+                    if (Unsafe.IsNullRef(ref batch) || batch.Count <= 0)
+                    {
+                        continue;
+                    }
+
+                    if (!meshes.TryGetDescriptor(key.MeshAssetId, out MeshAssetDescriptor descriptor))
+                    {
+                        throw new InvalidOperationException(
+                            $"{nameof(RaylibPrimitiveRenderer)} cannot draw unknown meshAssetId={key.MeshAssetId}.");
+                    }
+
+                    if (!TryGetOrLoadModel(key.MeshAssetId, in descriptor, out CachedModel cached))
+                    {
+                        WarnMissingModelSkipped(key.MeshAssetId, stableId: 0, "dynamic instanced model batch");
+                        continue;
+                    }
+
+                    Vector3 maxAbs = Vector3.Max(Vector3.Abs(cached.LocalMin), Vector3.Abs(cached.LocalMax));
+                    float modelRadius = maxAbs.Length();
+                    int drawCalls = useUploadedVbo
+                        ? DrawModelInstanceBatchFromPersistentVbo(cached.Model, batch, key.ColorKey, key.MaterialId)
+                        : DrawModelInstanceBatch(cached.Model, batch, key.ColorKey, key.MaterialId, modelRadius);
+                    totalInstances += batch.Count;
+                    batches += drawCalls;
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < _activeDynamicModelBatchKeys.Count; i++)
+                {
+                    ref ModelInstanceBatch batch = ref CollectionsMarshal.GetValueRefOrNullRef(
+                        _dynamicModelBatches,
+                        _activeDynamicModelBatchKeys[i]);
+                    if (!Unsafe.IsNullRef(ref batch))
+                    {
+                        batch.Count = 0;
+                        batch.HasGlTransforms = false;
+                    }
+                }
+
+                _activeDynamicModelBatchKeys.Clear();
+                if (_dynamicModelBatches.Count > 64 && _dynamicModelBatches.Count > activeKeyCount * 2)
+                {
+                    PruneStaleDynamicModelBatches(currentGeneration);
+                }
+                _dynamicModelBatchGeneration = unchecked(currentGeneration + 1);
+            }
+        }
+
+        private void PruneStaleDynamicModelBatches(int currentGeneration)
+        {
+            _staleDynamicModelBatchKeys.Clear();
+            foreach (var entry in _dynamicModelBatches)
+            {
+                if (entry.Value.Revision != currentGeneration)
+                {
+                    _staleDynamicModelBatchKeys.Add(entry.Key);
+                }
+            }
+
+            for (int i = 0; i < _staleDynamicModelBatchKeys.Count; i++)
+            {
+                var staleKey = _staleDynamicModelBatchKeys[i];
+                if (_dynamicModelBatches.Remove(staleKey, out ModelInstanceBatch removed))
+                {
+                    if (removed.Transforms != null &&
+                        removed.Transforms.Length > 0 &&
+                        _dynamicModelTransformPool.Count < 64)
+                    {
+                        _dynamicModelTransformPool.Push(removed.Transforms);
+                    }
+                    if (removed.GlTransforms != null &&
+                        removed.GlTransforms.Length > 0 &&
+                        _dynamicModelGlTransformPool.Count < 64)
+                    {
+                        _dynamicModelGlTransformPool.Push(removed.GlTransforms);
+                    }
+                }
+            }
+
+            _staleDynamicModelBatchKeys.Clear();
+        }
+
+        private int DrawModelInstanceBatchFromPersistentVbo(Model model, ModelInstanceBatch batch, uint colorKey, int materialId)
+        {
+            if (model.meshCount <= 0 || batch.Count <= 0)
+            {
+                return 0;
+            }
+
+            EnsureFrameLightingAppliedForInstancing();
+            int drawCalls = 0;
+            long drawStart = Stopwatch.GetTimestamp();
+            RaylibInstancedMaterialPipeline.RestoreOpaqueModelState();
+            RaylibLaneShader lane = ResolveInstancingLaneShader(materialId);
+            for (int meshIndex = 0; meshIndex < model.meshCount; meshIndex++)
+            {
+                Mesh mesh = model.meshes[meshIndex];
+                RaylibInstancedMaterialPipeline.RequireMeshNormals(in mesh, "Instanced ISM");
+                if (!_materialPipeline.TryResolveInstancedModelMaterial(model, meshIndex, materialId, lane.Shader, in lane.PbrLocs, _skyIbl, _frameShadow, out Material material))
+                {
+                    continue;
+                }
+                ApplyInstancedMaterialTint(ref material, colorKey, lane);
+                DrawMeshInstancedFromPersistentVbo(mesh, in material, batch.VboStart, batch.Count);
+                drawCalls++;
+            }
+
+            LastInstancedMeshDrawMs += (Stopwatch.GetTimestamp() - drawStart) * 1000.0 / Stopwatch.Frequency;
+            return drawCalls;
+        }
+
+        private void FlushMeshBatches(List<Batch> batches, ref int totalInstances, ref int batchCount, ref Mesh mesh, bool useUploadedVbo)
         {
             EnsureFrameLightingAppliedForInstancing();
             RaylibInstancedMaterialPipeline.RequireMeshNormals(in mesh, "Instanced primitive");
@@ -3604,9 +5099,16 @@ namespace Ludots.Raylib.Render
                 _materialPipeline.ApplyHostMaterialMaps(ref _material, b.MaterialId, lane.Shader, in lane.PbrLocs);
                 BindFrameShadow(ref _material);
 
-                fixed (RaylibMatrix* p = b.Transforms)
+                if (useUploadedVbo)
                 {
-                    Rl.DrawMeshInstanced(mesh, _material, p, b.Count);
+                    DrawMeshInstancedFromPersistentVbo(mesh, in _material, b.VboStart, b.Count);
+                }
+                else
+                {
+                    fixed (RaylibMatrix* p = b.Transforms)
+                    {
+                        Rl.DrawMeshInstanced(mesh, _material, p, b.Count);
+                    }
                 }
 
                 totalInstances += b.Count;
@@ -3813,6 +5315,14 @@ namespace Ludots.Raylib.Render
                 if (kvp.Value.Loaded)
                     kvp.Value.Lease?.Dispose();
             }
+
+            if (_dynamicInstanceVboId != 0 && Gl43.Initialized)
+            {
+                uint vbo = _dynamicInstanceVboId;
+                Gl43.DeleteBuffers(1, &vbo);
+                _dynamicInstanceVboId = 0;
+                _dynamicInstanceVboCapacity = 0;
+            }
             _textureCache.Clear();
 
             if (_proceduralMeshMaterialLoaded)
@@ -3901,6 +5411,7 @@ namespace Ludots.Raylib.Render
             public readonly int MaterialId;
             public RaylibMatrix[] Transforms;
             public int Count;
+            public int VboStart;
 
             public Batch(uint colorKey, int materialId = 0, int initialCapacity = 256)
             {
@@ -3924,8 +5435,11 @@ namespace Ludots.Raylib.Render
         {
             public readonly uint ColorKey;
             public RaylibMatrix[] Transforms;
+            public GlMat4[]? GlTransforms;
+            public bool HasGlTransforms;
             public int Count;
             public int Revision;
+            public int VboStart;
 
             public ModelInstanceBatch(uint colorKey, int initialCapacity = 256)
             {
@@ -3935,8 +5449,42 @@ namespace Ludots.Raylib.Render
                 Revision = int.MinValue;
             }
 
+            public static ModelInstanceBatch FromPooled(uint colorKey, RaylibMatrix[] transforms)
+            {
+                return new ModelInstanceBatch(colorKey, transforms);
+            }
+
+            public static ModelInstanceBatch FromGl(uint colorKey, GlMat4[] glTransforms)
+            {
+                return new ModelInstanceBatch(colorKey, glTransforms);
+            }
+
+            private ModelInstanceBatch(uint colorKey, GlMat4[] glTransforms)
+            {
+                ColorKey = colorKey;
+                Transforms = Array.Empty<RaylibMatrix>();
+                GlTransforms = glTransforms;
+                HasGlTransforms = true;
+                Count = 0;
+                Revision = int.MinValue;
+            }
+
+            private ModelInstanceBatch(uint colorKey, RaylibMatrix[] transforms)
+            {
+                ColorKey = colorKey;
+                Transforms = transforms;
+                GlTransforms = null;
+                HasGlTransforms = false;
+                Count = 0;
+                Revision = int.MinValue;
+            }
+
             public void Add(in RaylibMatrix matrix)
             {
+                if (Transforms == null || Transforms.Length == 0)
+                {
+                    Transforms = new RaylibMatrix[256];
+                }
                 if (Count >= Transforms.Length)
                 {
                     Array.Resize(ref Transforms, Transforms.Length * 2);
@@ -3944,6 +5492,15 @@ namespace Ludots.Raylib.Render
 
                 Transforms[Count++] = matrix;
             }
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct GlMat4
+        {
+            public float c00, c01, c02, c03;
+            public float c10, c11, c12, c13;
+            public float c20, c21, c22, c23;
+            public float c30, c31, c32, c33;
         }
     }
 }

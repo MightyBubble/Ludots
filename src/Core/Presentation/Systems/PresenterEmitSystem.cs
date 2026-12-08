@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Arch.Core;
+using Arch.Core.Extensions.Dangerous;
+using Arch.LowLevel.Jagged;
 using Arch.System;
 using Ludots.Core.Gameplay.GAS.Components;
 using Ludots.Core.Mathematics;
@@ -17,6 +19,7 @@ using Ludots.Core.Presentation.Surfaces;
 using Ludots.Core.Client;
 using Ludots.Core.Scripting;
 using Ludots.Platform.Abstractions;
+using Schedulers;
 
 namespace Ludots.Core.Presentation.Systems
 {
@@ -29,6 +32,17 @@ namespace Ludots.Core.Presentation.Systems
             public float YDriftPerSecond;
             public AssetBindingConfig Asset;
             public SkinnedVisualBatchItem Template;
+        }
+
+        private struct MovableMeshFastTemplate
+        {
+            public bool Valid;
+            public int SlotIndex;
+            public int ColorParamKey;
+            public float YDriftPerSecond;
+            public bool IsStaticInstanceLane;
+            public AssetBindingConfig Asset;
+            public PrimitiveDrawItem Template;
         }
 
         private static readonly QueryDescription EmitQuery = new QueryDescription()
@@ -56,6 +70,9 @@ namespace Ludots.Core.Presentation.Systems
         private readonly PresenterVisualStableIdTable? _visualStableIds;
         private readonly PresentationTimingDiagnostics? _timingDiagnostics;
         private readonly List<Entity> _pendingDestroy = new(256);
+        private Chunk[] _emitChunks = Array.Empty<Chunk>();
+        private ParallelMovableEmitJob[] _movableEmitJobs = Array.Empty<ParallelMovableEmitJob>();
+        private JobHandle[] _movableEmitHandles = Array.Empty<JobHandle>();
         private readonly Dictionary<Entity, PresentationRequestReplay> _singleRequestReplayCache = new();
         private readonly WorldHudPresentBehavior _worldHudBehavior = new();
         private int _retainedHudPositionUpdates;
@@ -112,8 +129,28 @@ namespace Ludots.Core.Presentation.Systems
             PresenterDefinition? cachedDefinition = null;
             bool cachedFastDefinition = false;
             SkinnedStaticBatchLane cachedSkinnedLane = default;
+            MovableMeshFastTemplate cachedMovableMeshTemplate = default;
+            JaggedArray<EntityData> entityData = World.GetEntityDataArray();
+            int entityDataLength = entityData.Capacity;
+            int emitChunkCount = 0;
             foreach (ref var chunk in World.Query(in EmitQuery))
             {
+                if (emitChunkCount >= _emitChunks.Length)
+                {
+                    Array.Resize(ref _emitChunks, Math.Max(64, _emitChunks.Length * 2));
+                }
+                _emitChunks[emitChunkCount++] = chunk;
+            }
+
+            if (emitChunkCount >= 8 && World.SharedJobScheduler is { IsMainThread: true } scheduler)
+            {
+                EmitChunksParallelFirst(scheduler, emitChunkCount, deltaTime, entityData, entityDataLength);
+            }
+            else
+            {
+            for (int ci = 0; ci < emitChunkCount; ci++)
+            {
+                ref Chunk chunk = ref _emitChunks[ci];
                 ref Entity entityFirst = ref chunk.Entity(0);
                 Span<PresenterState> states = chunk.GetSpan<PresenterState>();
                 Span<PresenterCullState> culls = chunk.GetSpan<PresenterCullState>();
@@ -126,6 +163,15 @@ namespace Ludots.Core.Presentation.Systems
                 Span<PresenterAnimatorSlot> animatorSlots = hasAnimatorSlots
                     ? chunk.GetSpan<PresenterAnimatorSlot>()
                     : default;
+                bool hasVectorParams = chunk.Has<PresenterVectorParams>();
+                Span<PresenterVectorParams> vectorParams = hasVectorParams
+                    ? chunk.GetSpan<PresenterVectorParams>()
+                    : default;
+                bool hasVectorDefaults = chunk.Has<PresenterVectorDefaults>();
+                Span<PresenterVectorDefaults> vectorDefaults = hasVectorDefaults
+                    ? chunk.GetSpan<PresenterVectorDefaults>()
+                    : default;
+                bool hasParent = chunk.Has<PresenterParent>();
 
                 foreach (int index in chunk)
                 {
@@ -136,7 +182,8 @@ namespace Ludots.Core.Presentation.Systems
                         ref cachedDefId,
                         ref cachedDefinition,
                         ref cachedFastDefinition,
-                        ref cachedSkinnedLane);
+                        ref cachedSkinnedLane,
+                        ref cachedMovableMeshTemplate);
 
                     if (cachedDefinition == null)
                     {
@@ -161,6 +208,27 @@ namespace Ludots.Core.Presentation.Systems
                                 ref emitCaches[index],
                                 deltaTime,
                                 hasAnimatorSlots ? animatorSlots[index].Value : -1);
+                        }
+                        else if (cachedMovableMeshTemplate.Valid)
+                        {
+                            ProcessMovableMeshFastChunkEntity(
+                                entity,
+                                ref state,
+                                in cachedMovableMeshTemplate,
+                                ref culls[index],
+                                ref positions[index],
+                                ref rotations[index],
+                                ref scales[index],
+                                ref emitCaches[index],
+                                deltaTime,
+                                entityData,
+                                entityDataLength,
+                                hasVectorParams,
+                                vectorParams,
+                                hasVectorDefaults,
+                                vectorDefaults,
+                                hasParent,
+                                index);
                         }
                         else
                         {
@@ -193,6 +261,7 @@ namespace Ludots.Core.Presentation.Systems
                         deltaTime,
                         clearDirtyAfterProcessing: false);
                 }
+            }
             }
 
             ProcessDirtyStaticEmitEntities();
@@ -246,7 +315,8 @@ namespace Ludots.Core.Presentation.Systems
             ref int cachedDefId,
             ref PresenterDefinition? cachedDefinition,
             ref bool cachedFastDefinition,
-            ref SkinnedStaticBatchLane cachedSkinnedLane)
+            ref SkinnedStaticBatchLane cachedSkinnedLane,
+            ref MovableMeshFastTemplate cachedMovableMeshTemplate)
         {
             if (definitionId == cachedDefId)
             {
@@ -259,6 +329,545 @@ namespace Ludots.Core.Presentation.Systems
                 : null;
             cachedFastDefinition = cachedDefinition != null && IsVisualProxyFastDefinition(cachedDefinition);
             cachedSkinnedLane = BuildSkinnedStaticBatchLane(definitionId, cachedDefinition, cachedFastDefinition);
+            cachedMovableMeshTemplate = BuildMovableMeshFastTemplate(definitionId, cachedDefinition, cachedFastDefinition);
+        }
+
+        private MovableMeshFastTemplate BuildMovableMeshFastTemplate(
+            int definitionId,
+            PresenterDefinition? definition,
+            bool fastDefinition)
+        {
+            MovableMeshFastTemplate fast = default;
+            if (!fastDefinition || !definition!.SupportsSingleVisualProxyFastEmit)
+            {
+                return fast;
+            }
+
+            int behaviorIndex = definition.SingleVisualProxyFastBehaviorIndex;
+            if ((uint)behaviorIndex >= (uint)definition.Behaviors.Length)
+            {
+                return fast;
+            }
+
+            ref readonly BehaviorSlot slot = ref definition.Behaviors[behaviorIndex];
+            ref readonly AssetBindingConfig asset = ref slot.AssetBinding;
+            if (asset.AssetKind != AssetKind.Mesh || asset.Mobility != VisualMobility.Movable)
+            {
+                return fast;
+            }
+
+            VisualRenderPath renderPath = asset.RenderPath;
+            if (renderPath == VisualRenderPath.None ||
+                renderPath.IsSkinnedLane() ||
+                renderPath.SupportsAnimatorPackedState())
+            {
+                return fast;
+            }
+
+            if (asset.VisibilityParamKey >= 0 ||
+                asset.AssetIdParamKey >= 0 ||
+                asset.AssetSwapParamKey >= 0 ||
+                asset.MaterialParamKey >= 0 ||
+                asset.ScaleParamKey >= 0 ||
+                slot.Style.AlphaPolicy == BehaviorAlphaPolicy.FadeOverLifetime)
+            {
+                return fast;
+            }
+
+            MaterialCustomDataSlotBinding[] customDataSlots = asset.MaterialCustomData.Slots;
+            if (customDataSlots != null && customDataSlots.Length > 0)
+            {
+                return fast;
+            }
+
+            fast.Valid = true;
+            fast.SlotIndex = slot.SlotIndex;
+            fast.ColorParamKey = asset.ColorParamKey;
+            fast.YDriftPerSecond = slot.Motion.YDriftPerSecond;
+            fast.IsStaticInstanceLane = renderPath.IsStaticInstanceLane();
+            fast.Asset = asset;
+            fast.Template = new PrimitiveDrawItem
+            {
+                MeshAssetId = asset.AssetId,
+                Color = ResolveAuthoredColor(in slot),
+                MaterialId = asset.MaterialId,
+                TemplateId = definitionId,
+                AnimationProfileId = definition.AnimationProfileId,
+                RenderPath = renderPath,
+                AssetKind = asset.AssetKind,
+                SurfaceLayerKey = asset.SurfaceLayerKey,
+                SortId = asset.SortId,
+                MaterialCustomData = default,
+                Animator = default,
+                AnimationOverlay = default,
+                Visibility = VisualVisibility.Visible,
+                Mobility = VisualMobility.Movable,
+                Flags = VisualRuntimeFlags.Visible,
+            };
+            return fast;
+        }
+
+        private void ProcessMovableMeshFastChunkEntity(
+            Entity entity,
+            ref PresenterState state,
+            in MovableMeshFastTemplate fast,
+            ref PresenterCullState cull,
+            ref PresenterWorldPosition position,
+            ref PresenterWorldRotation rotation,
+            ref PresenterWorldScale scale,
+            ref PresenterEmitCache emitCache,
+            float deltaTime,
+            JaggedArray<EntityData> entityData,
+            int entityDataLength,
+            bool hasVectorParams,
+            Span<PresenterVectorParams> vectorParams,
+            bool hasVectorDefaults,
+            Span<PresenterVectorDefaults> vectorDefaults,
+            bool hasParent,
+            int index)
+        {
+            state.Elapsed += deltaTime;
+
+            if (state.AnchorKind == PresentationAnchorKind.Entity)
+            {
+                Entity owner = state.OwnerEntity;
+                if ((uint)owner.Id >= (uint)entityDataLength ||
+                    entityData[owner.Id].Archetype == null ||
+                    entityData[owner.Id].Version != owner.Version)
+                {
+                    RemoveReplayCache(entity);
+                    _pendingDestroy.Add(entity);
+                    UpdateEmitCache(
+                        ref emitCache,
+                        state.Version,
+                        position.Value,
+                        ownerCullVisible: false,
+                        cull.LOD,
+                        stableVisualPresent: 0,
+                        retainedRequestPresent: 0);
+                    return;
+                }
+            }
+
+            if (!cull.OwnerCullVisible)
+            {
+                RemoveReplayCache(entity);
+                UpdateEmitCache(
+                    ref emitCache,
+                    state.Version,
+                    position.Value,
+                    ownerCullVisible: false,
+                    cull.LOD,
+                    stableVisualPresent: 0,
+                    retainedRequestPresent: 0);
+                return;
+            }
+
+            if (IsBehaviorActive(state.BehaviorActiveMask, fast.SlotIndex))
+            {
+                bool lodVisible = !fast.Asset.HasMaxLod || cull.LOD <= fast.Asset.MaxLod;
+                if (lodVisible)
+                {
+                PrimitiveDrawItem item = fast.Template;
+                Vector3 resolvedPosition = fast.YDriftPerSecond == 0f
+                    ? position.Value
+                    : PresenterAssetEmitRuntime.ResolvePosition(in state, position.Value, fast.YDriftPerSecond);
+                item.Position = ResolveAssetPosition(resolvedPosition, rotation.Value, scale.Value, in fast.Asset);
+                item.Rotation = ResolveAssetRotation(in fast.Asset, rotation.Value);
+                item.Scale = AssetBindingVisualScale.Resolve(in fast.Asset, scale.Value, 1f);
+                if (fast.ColorParamKey >= 0)
+                {
+                    if (hasVectorParams && vectorParams[index].TryGet(fast.ColorParamKey, out Vector4 overrideColor))
+                    {
+                        item.Color = overrideColor;
+                    }
+                    else if (hasVectorDefaults && vectorDefaults[index].TryGet(fast.ColorParamKey, out Vector4 defaultColor))
+                    {
+                        item.Color = defaultColor;
+                    }
+                    else if (hasParent && _runtime.TryResolveVector(entity, fast.ColorParamKey, out Vector4 inheritedColor))
+                    {
+                        item.Color = inheritedColor;
+                    }
+                    else
+                    {
+                        item.Color = RequireVectorParam(entity, fast.ColorParamKey, "AssetBinding.colorParamKey");
+                    }
+                }
+
+                item.OwnerStableId = state.OwnerStableId;
+                item.StableId = PresenterBehaviorRuntimeUtility.ComposeVisualStableId(
+                    state.StableId,
+                    fast.SlotIndex,
+                    fast.Asset.AssetKind,
+                    state.DefId);
+                item.LOD = cull.LOD;
+                var proxy = new PresentationVisualProxy
+                {
+                    ProxyKind = PresentationVisualProxyKind.Presenter,
+                    Payload = item.Payload,
+                    Mobility = item.Mobility,
+                    Flags = item.Flags,
+                    LOD = item.LOD,
+                };
+                _requests.AddVisualProxy(state.OwnerEntity, in proxy);
+                }
+            }
+
+            UpdateEmitCache(
+                ref emitCache,
+                state.Version,
+                position.Value,
+                ownerCullVisible: true,
+                cull.LOD,
+                stableVisualPresent: 0,
+                retainedRequestPresent: 0);
+        }
+
+        private void EmitChunksParallelFirst(
+            JobScheduler scheduler,
+            int emitChunkCount,
+            float deltaTime,
+            JaggedArray<EntityData> entityData,
+            int entityDataLength)
+        {
+            int workers = Math.Min(Math.Clamp(Environment.ProcessorCount / 2, 2, 8), emitChunkCount);
+            if (_movableEmitJobs.Length < workers)
+            {
+                var jobs = new ParallelMovableEmitJob[workers];
+                for (int i = 0; i < _movableEmitJobs.Length; i++) jobs[i] = _movableEmitJobs[i];
+                for (int i = _movableEmitJobs.Length; i < workers; i++) jobs[i] = new ParallelMovableEmitJob();
+                _movableEmitJobs = jobs;
+                _movableEmitHandles = new JobHandle[workers];
+            }
+
+            int baseLen = emitChunkCount / workers;
+            int rem = emitChunkCount % workers;
+            int start = 0;
+            for (int w = 0; w < workers; w++)
+            {
+                int len = baseLen + (w < rem ? 1 : 0);
+                var job = _movableEmitJobs[w];
+                job.System = this;
+                job.Chunks = _emitChunks;
+                job.StartChunk = start;
+                job.EndChunk = start + len;
+                job.DeltaTime = deltaTime;
+                job.EntityData = entityData;
+                job.EntityDataLength = entityDataLength;
+                job.ItemCount = 0;
+                job.StaticLaneCount = 0;
+                job.FallbackCount = 0;
+                _movableEmitHandles[w] = scheduler.Schedule(job);
+                start += len;
+            }
+
+            scheduler.Flush();
+            int totalItems = 0;
+            int totalStaticLane = 0;
+            for (int w = 0; w < workers; w++)
+            {
+                _movableEmitHandles[w].Complete();
+                totalItems += _movableEmitJobs[w].ItemCount;
+                totalStaticLane += _movableEmitJobs[w].StaticLaneCount;
+            }
+
+            if (totalItems > 0)
+            {
+                Span<PrimitiveDrawItem> dst = _requests.ReserveDirectMovablePrimitives(totalItems, totalStaticLane);
+                if (totalItems >= 4096)
+                {
+                    CopyWorkerItemsParallel(scheduler, workers, dst);
+                }
+                else
+                {
+                    int offset = 0;
+                    for (int w = 0; w < workers; w++)
+                    {
+                        var job = _movableEmitJobs[w];
+                        if (job.ItemCount > 0)
+                        {
+                            job.Items.AsSpan(0, job.ItemCount).CopyTo(dst.Slice(offset, job.ItemCount));
+                            offset += job.ItemCount;
+                        }
+                    }
+                }
+            }
+
+            int cachedDefId = -1;
+            PresenterDefinition? cachedDefinition = null;
+            bool cachedFastDefinition = false;
+            SkinnedStaticBatchLane cachedSkinnedLane = default;
+            MovableMeshFastTemplate cachedMovableMeshTemplate = default;
+            for (int w = 0; w < workers; w++)
+            {
+                var job = _movableEmitJobs[w];
+                int fallbackCount = job.FallbackCount;
+                for (int f = 0; f < fallbackCount; f++)
+                {
+                    (int ci, int index) = job.Fallbacks[f];
+                    ref Chunk chunk = ref _emitChunks[ci];
+                    ref Entity entityFirst = ref chunk.Entity(0);
+                    Span<PresenterState> states = chunk.GetSpan<PresenterState>();
+                    Span<PresenterCullState> culls = chunk.GetSpan<PresenterCullState>();
+                    Span<PresenterWorldPosition> positions = chunk.GetSpan<PresenterWorldPosition>();
+                    Span<PresenterWorldRotation> rotations = chunk.GetSpan<PresenterWorldRotation>();
+                    Span<PresenterWorldFacing> facings = chunk.GetSpan<PresenterWorldFacing>();
+                    Span<PresenterWorldScale> scales = chunk.GetSpan<PresenterWorldScale>();
+                    Span<PresenterEmitCache> emitCaches = chunk.GetSpan<PresenterEmitCache>();
+                    bool hasAnimatorSlots = chunk.Has<PresenterAnimatorSlot>();
+                    Span<PresenterAnimatorSlot> animatorSlots = hasAnimatorSlots ? chunk.GetSpan<PresenterAnimatorSlot>() : default;
+
+                    Entity entity = Unsafe.Add(ref entityFirst, index);
+                    ref PresenterState state = ref states[index];
+                    ResolveCachedDefinition(
+                        state.DefId,
+                        ref cachedDefId,
+                        ref cachedDefinition,
+                        ref cachedFastDefinition,
+                        ref cachedSkinnedLane,
+                        ref cachedMovableMeshTemplate);
+                    if (cachedDefinition == null)
+                    {
+                        RemoveReplayCache(entity);
+                        continue;
+                    }
+
+                    if (cachedFastDefinition)
+                    {
+                        if (cachedSkinnedLane.Valid)
+                        {
+                            ProcessSkinnedStaticBatchChunkEntity(
+                                entity, ref state, cachedDefinition, in cachedSkinnedLane,
+                                ref culls[index], ref positions[index], ref rotations[index],
+                                ref facings[index], ref scales[index], ref emitCaches[index],
+                                deltaTime, hasAnimatorSlots ? animatorSlots[index].Value : -1);
+                        }
+                        else
+                        {
+                            ProcessSingleVisualProxyFastChunkEntity(
+                                entity, ref state, cachedDefinition,
+                                ref culls[index], ref positions[index], ref rotations[index],
+                                ref facings[index], ref scales[index], ref emitCaches[index],
+                                deltaTime, hasAnimatorSlots ? animatorSlots[index].Value : -1);
+                        }
+                        continue;
+                    }
+
+                    ProcessEmitEntity(
+                        entity, ref state, ref culls[index], ref positions[index],
+                        ref rotations[index], ref facings[index], ref scales[index],
+                        ref emitCaches[index], deltaTime, clearDirtyAfterProcessing: false);
+                }
+            }
+        }
+
+        private sealed class ParallelMovableEmitJob : IJob
+        {
+            public PresenterEmitSystem System = null!;
+            public Chunk[] Chunks = Array.Empty<Chunk>();
+            public int StartChunk;
+            public int EndChunk;
+            public float DeltaTime;
+            public JaggedArray<EntityData> EntityData = null!;
+            public int EntityDataLength;
+            public PrimitiveDrawItem[] Items = new PrimitiveDrawItem[1024];
+            public int ItemCount;
+            public int StaticLaneCount;
+            public (int ChunkIndex, int Row)[] Fallbacks = new (int, int)[64];
+            public int FallbackCount;
+
+            public void Execute()
+            {
+                int itemCount = 0;
+                int staticLaneCount = 0;
+                int fallbackCount = 0;
+                int cachedDefId = -1;
+                MovableMeshFastTemplate fast = default;
+                PresenterDefinitionRegistry definitions = System._definitions;
+
+                for (int ci = StartChunk; ci < EndChunk; ci++)
+                {
+                    ref Chunk chunk = ref Chunks[ci];
+                    int count = chunk.Count;
+                    Span<PresenterState> states = chunk.GetSpan<PresenterState>();
+                    Span<PresenterCullState> culls = chunk.GetSpan<PresenterCullState>();
+                    Span<PresenterWorldPosition> positions = chunk.GetSpan<PresenterWorldPosition>();
+                    Span<PresenterWorldRotation> rotations = chunk.GetSpan<PresenterWorldRotation>();
+                    Span<PresenterWorldScale> scales = chunk.GetSpan<PresenterWorldScale>();
+                    Span<PresenterEmitCache> emitCaches = chunk.GetSpan<PresenterEmitCache>();
+                    bool hasVectorParams = chunk.Has<PresenterVectorParams>();
+                    Span<PresenterVectorParams> vectorParams = hasVectorParams ? chunk.GetSpan<PresenterVectorParams>() : default;
+                    bool hasVectorDefaults = chunk.Has<PresenterVectorDefaults>();
+                    Span<PresenterVectorDefaults> vectorDefaults = hasVectorDefaults ? chunk.GetSpan<PresenterVectorDefaults>() : default;
+                    bool hasParent = chunk.Has<PresenterParent>();
+                    Span<PresenterParent> parents = hasParent ? chunk.GetSpan<PresenterParent>() : default;
+
+                    for (int index = count - 1; index >= 0; index--)
+                    {
+                        ref PresenterState state = ref states[index];
+                        if (state.DefId != cachedDefId)
+                        {
+                            cachedDefId = state.DefId;
+                            PresenterDefinition? def = definitions.TryGet(cachedDefId, out PresenterDefinition found) ? found : null;
+                            bool isFastDef = def != null && IsVisualProxyFastDefinition(def);
+                            fast = System.BuildMovableMeshFastTemplate(cachedDefId, def, isFastDef);
+                        }
+
+                        if (!fast.Valid || (hasParent && parents[index].Parent != Entity.Null))
+                        {
+                            AddFallback(ci, index, ref fallbackCount);
+                            continue;
+                        }
+
+                        if (state.AnchorKind == PresentationAnchorKind.Entity)
+                        {
+                            Entity owner = state.OwnerEntity;
+                            if ((uint)owner.Id >= (uint)EntityDataLength ||
+                                EntityData[owner.Id].Archetype == null ||
+                                EntityData[owner.Id].Version != owner.Version)
+                            {
+                                AddFallback(ci, index, ref fallbackCount);
+                                continue;
+                            }
+                        }
+
+                        ref PresenterCullState cull = ref culls[index];
+                        if (!cull.OwnerCullVisible)
+                        {
+                            AddFallback(ci, index, ref fallbackCount);
+                            continue;
+                        }
+
+                        if (IsBehaviorActive(state.BehaviorActiveMask, fast.SlotIndex) &&
+                            (!fast.Asset.HasMaxLod || cull.LOD <= fast.Asset.MaxLod))
+                        {
+                            PrimitiveDrawItem item = fast.Template;
+                            if (fast.ColorParamKey >= 0)
+                            {
+                                if (hasVectorParams && vectorParams[index].TryGet(fast.ColorParamKey, out Vector4 overrideColor))
+                                {
+                                    item.Color = overrideColor;
+                                }
+                                else if (hasVectorDefaults && vectorDefaults[index].TryGet(fast.ColorParamKey, out Vector4 defaultColor))
+                                {
+                                    item.Color = defaultColor;
+                                }
+                                else
+                                {
+                                    AddFallback(ci, index, ref fallbackCount);
+                                    continue;
+                                }
+                            }
+
+                            state.Elapsed += DeltaTime;
+                            Vector3 resolvedPosition = fast.YDriftPerSecond == 0f
+                                ? positions[index].Value
+                                : PresenterAssetEmitRuntime.ResolvePosition(in state, positions[index].Value, fast.YDriftPerSecond);
+                            item.Position = ResolveAssetPosition(resolvedPosition, rotations[index].Value, scales[index].Value, in fast.Asset);
+                            item.Rotation = ResolveAssetRotation(in fast.Asset, rotations[index].Value);
+                            item.Scale = AssetBindingVisualScale.Resolve(in fast.Asset, scales[index].Value, 1f);
+
+                            item.OwnerStableId = state.OwnerStableId;
+                            item.StableId = PresenterBehaviorRuntimeUtility.ComposeVisualStableId(
+                                state.StableId,
+                                fast.SlotIndex,
+                                fast.Asset.AssetKind,
+                                state.DefId);
+                            item.LOD = cull.LOD;
+                            if (itemCount >= Items.Length)
+                            {
+                                Array.Resize(ref Items, Items.Length * 2);
+                            }
+                            Items[itemCount++] = item;
+                            if (fast.IsStaticInstanceLane)
+                            {
+                                staticLaneCount++;
+                            }
+                        }
+                        else
+                        {
+                            state.Elapsed += DeltaTime;
+                        }
+
+                        UpdateEmitCache(
+                            ref emitCaches[index],
+                            state.Version,
+                            positions[index].Value,
+                            ownerCullVisible: true,
+                            cull.LOD,
+                            stableVisualPresent: 0,
+                            retainedRequestPresent: 0);
+                    }
+                }
+
+                ItemCount = itemCount;
+                StaticLaneCount = staticLaneCount;
+                FallbackCount = fallbackCount;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void AddFallback(int ci, int row, ref int fallbackCount)
+            {
+                if (fallbackCount >= Fallbacks.Length)
+                {
+                    Array.Resize(ref Fallbacks, Fallbacks.Length * 2);
+                }
+                Fallbacks[fallbackCount++] = (ci, row);
+            }
+        }
+
+        private CopyWorkerItemsJob[] _workerCopyJobs = Array.Empty<CopyWorkerItemsJob>();
+        private JobHandle[] _workerCopyHandles = Array.Empty<JobHandle>();
+
+        private unsafe void CopyWorkerItemsParallel(JobScheduler scheduler, int workers, Span<PrimitiveDrawItem> dst)
+        {
+            if (_workerCopyJobs.Length < workers)
+            {
+                var jobs = new CopyWorkerItemsJob[workers];
+                for (int i = 0; i < _workerCopyJobs.Length; i++) jobs[i] = _workerCopyJobs[i];
+                for (int i = _workerCopyJobs.Length; i < workers; i++) jobs[i] = new CopyWorkerItemsJob();
+                _workerCopyJobs = jobs;
+                _workerCopyHandles = new JobHandle[workers];
+            }
+
+            fixed (PrimitiveDrawItem* pDst = dst)
+            {
+                int offset = 0;
+                int scheduled = 0;
+                for (int w = 0; w < workers; w++)
+                {
+                    var emitJob = _movableEmitJobs[w];
+                    int count = emitJob.ItemCount;
+                    if (count <= 0) continue;
+                    var copyJob = _workerCopyJobs[scheduled];
+                    copyJob.Source = emitJob.Items;
+                    copyJob.Dst = pDst + offset;
+                    copyJob.Count = count;
+                    _workerCopyHandles[scheduled] = scheduler.Schedule(copyJob);
+                    scheduled++;
+                    offset += count;
+                }
+
+                scheduler.Flush();
+                for (int i = 0; i < scheduled; i++) _workerCopyHandles[i].Complete();
+            }
+        }
+
+        private sealed unsafe class CopyWorkerItemsJob : IJob
+        {
+            public PrimitiveDrawItem[] Source = Array.Empty<PrimitiveDrawItem>();
+            public PrimitiveDrawItem* Dst;
+            public int Count;
+
+            public void Execute()
+            {
+                fixed (PrimitiveDrawItem* pSrc = Source)
+                {
+                    long bytes = (long)Count * sizeof(PrimitiveDrawItem);
+                    Buffer.MemoryCopy(pSrc, Dst, bytes, bytes);
+                }
+            }
         }
 
         private SkinnedStaticBatchLane BuildSkinnedStaticBatchLane(
@@ -1436,14 +2045,14 @@ namespace Ludots.Core.Presentation.Systems
                 return;
             }
 
-            int emitRequestStartCount = _requests.Count;
+            int emitRequestStartCount = _requests.OpCount;
             if (ownerCullVisible && definition.HasSurfaceAuthoring)
             {
                 EmitSurfaceSourceIfAny(in state, position.Value, definition, cull.LOD);
             }
 
             bool emittedStableVisual = false;
-            int requestStartCount = replayEligible ? _requests.Count : -1;
+            int requestStartCount = replayEligible ? _requests.OpCount : -1;
             if (definition.HasAssetBindingBehavior)
             {
                 emittedStableVisual =
@@ -1486,14 +2095,14 @@ namespace Ludots.Core.Presentation.Systems
             }
 
             byte retainedRequestPresent = definition.UsesRetainedPresentationRequest
-                ? (_requests.Count > emitRequestStartCount ? (byte)1 : (byte)0)
+                ? (_requests.OpCount > emitRequestStartCount ? (byte)1 : (byte)0)
                 : (byte)0;
             if (definition.HasSurfaceAuthoring && emitCache.RetainedRequestPresent != 0)
             {
                 retainedRequestPresent = 1;
             }
 
-            if (ownerCullVisible && !emittedStableVisual && _requests.Count == emitRequestStartCount && emitCache.CachedVersion != 0)
+            if (ownerCullVisible && !emittedStableVisual && _requests.OpCount == emitRequestStartCount && emitCache.CachedVersion != 0)
             {
                 if (definition.UsesRetainedPresentationRequest && emitCache.RetainedRequestPresent != 0)
                 {
@@ -2122,7 +2731,7 @@ namespace Ludots.Core.Presentation.Systems
                 return;
             }
 
-            int emittedCount = _requests.Count - requestStartCount;
+            int emittedCount = _requests.OpCount - requestStartCount;
             if (emittedCount != 1)
             {
                 RemoveReplayCache(entity);
