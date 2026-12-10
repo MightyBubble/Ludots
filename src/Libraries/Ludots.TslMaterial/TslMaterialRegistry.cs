@@ -12,7 +12,7 @@ public sealed class TslMaterialRegistry
     private sealed class Entry
     {
         public ulong Handle { get; init; }
-        public ulong SignatureHash { get; init; }
+        public ulong SignatureHash { get; set; }
         public TslShellKind ShellKind { get; init; }
         public TslParsedProgram Program { get; set; } = null!;
         public uint BytecodeCrc32 { get; set; }
@@ -61,6 +61,11 @@ public sealed class TslMaterialRegistry
             if (signatureHash != 0 && _signatureToHandle.TryGetValue(signatureHash, out ulong existingHandle))
             {
                 var existing = _byHandle[existingHandle];
+                if (existing.ShellKind != expectedShell)
+                {
+                    _totalRejections++;
+                    return TslResult.ShellMismatch;
+                }
                 existing.RefCount++;
                 _totalRegistrations++;
                 handle = existingHandle;
@@ -112,6 +117,11 @@ public sealed class TslMaterialRegistry
                 return TslResult.ShellMismatch;
             }
 
+            if (entry.SignatureHash != 0)
+            {
+                _signatureToHandle.Remove(entry.SignatureHash);
+                entry.SignatureHash = 0;
+            }
             entry.Program = report.Program!;
             entry.BytecodeCrc32 = report.Program!.Header.PayloadCrc32;
             _totalHotUpdates++;

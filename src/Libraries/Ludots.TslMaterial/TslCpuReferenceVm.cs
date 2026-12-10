@@ -17,18 +17,24 @@ public sealed class TslVmEvalInput
 public struct TslVmEvalOutput
 {
     public Vector3 BaseColor;
-    public Vector3 TangentNormal; // OpenGL by default; DirectX Y-flipped when ConvertOutputToUeConventions == true
+    public Vector3 TangentNormal;
     public float Ao;
     public float Roughness;
     public float Metallic;
     public Vector3 Emissive;
     public float Opacity;
-    public Vector3 WorldPositionOffset; // Y-up meters by default; UE Z-up cm when ConvertOutputToUeConventions == true
+    public Vector3 WorldPositionOffset;
 }
 
 public static class TslCpuReferenceVm
 {
     private static float Saturate(float v) => Math.Clamp(v, 0f, 1f);
+
+    private static Vector3 SafeNormalize(Vector3 v)
+    {
+        float lenSq = v.LengthSquared();
+        return lenSq > 1e-8f ? v / MathF.Sqrt(lenSq) : Vector3.UnitZ;
+    }
 
     private static float Smoothstep(float e0, float e1, float x)
     {
@@ -39,12 +45,15 @@ public static class TslCpuReferenceVm
         return t * t * (3f - 2f * t);
     }
 
+    private static float ReadSlot(float[] slots, int idx) =>
+        slots[Math.Clamp(idx, 0, TslBytecodeProtocol.MaxInstanceSlots - 1)];
+
     public static TslVmEvalOutput Evaluate(TslParsedProgram program, TslVmEvalInput input)
     {
         var output = new TslVmEvalOutput
         {
             BaseColor = Vector3.Zero,
-            TangentNormal = new Vector3(0f, 0f, 1f),
+            TangentNormal = Vector3.UnitZ,
             Ao = 1f,
             Roughness = 0.5f,
             Metallic = 0f,
@@ -89,27 +98,35 @@ public static class TslCpuReferenceVm
                     break;
                 case TslOpcode.LoadInstanceSlot:
                 {
-                    int bIdx = inst.Aux0;
+                    int bIdx = Math.Clamp((int)inst.Aux0, 0, TslBytecodeProtocol.MaxInstanceSlots - 1);
                     if (inst.Aux1 <= 1)
                     {
-                        float v = input.InstanceSlots[bIdx];
+                        float v = ReadSlot(input.InstanceSlots, bIdx);
                         regs[dst] = new Vector4(v, v, v, v);
+                    }
+                    else if (inst.Aux1 == 2)
+                    {
+                        regs[dst] = new Vector4(
+                            ReadSlot(input.InstanceSlots, bIdx),
+                            ReadSlot(input.InstanceSlots, bIdx + 1),
+                            0f,
+                            1f);
                     }
                     else if (inst.Aux1 == 3)
                     {
                         regs[dst] = new Vector4(
-                            input.InstanceSlots[bIdx],
-                            input.InstanceSlots[bIdx + 1],
-                            input.InstanceSlots[bIdx + 2],
+                            ReadSlot(input.InstanceSlots, bIdx),
+                            ReadSlot(input.InstanceSlots, bIdx + 1),
+                            ReadSlot(input.InstanceSlots, bIdx + 2),
                             1f);
                     }
                     else
                     {
                         regs[dst] = new Vector4(
-                            input.InstanceSlots[bIdx],
-                            input.InstanceSlots[bIdx + 1],
-                            input.InstanceSlots[bIdx + 2],
-                            input.InstanceSlots[bIdx + 3]);
+                            ReadSlot(input.InstanceSlots, bIdx),
+                            ReadSlot(input.InstanceSlots, bIdx + 1),
+                            ReadSlot(input.InstanceSlots, bIdx + 2),
+                            ReadSlot(input.InstanceSlots, bIdx + 3));
                     }
                     break;
                 }
@@ -123,18 +140,10 @@ public static class TslCpuReferenceVm
                         0f,
                         0f);
                     break;
-                case TslOpcode.Add:
-                    regs[dst] = a + b;
-                    break;
-                case TslOpcode.Sub:
-                    regs[dst] = a - b;
-                    break;
-                case TslOpcode.Mul:
-                    regs[dst] = a * b;
-                    break;
-                case TslOpcode.Mad:
-                    regs[dst] = a * b + c;
-                    break;
+                case TslOpcode.Add: regs[dst] = a + b; break;
+                case TslOpcode.Sub: regs[dst] = a - b; break;
+                case TslOpcode.Mul: regs[dst] = a * b; break;
+                case TslOpcode.Mad: regs[dst] = a * b + c; break;
                 case TslOpcode.Lerp:
                 {
                     Vector4 t = inst.Aux0 != 0 ? new Vector4(c.X) : c;
@@ -142,8 +151,12 @@ public static class TslCpuReferenceVm
                     break;
                 }
                 case TslOpcode.Clamp:
-                    regs[dst] = Vector4.Clamp(a, new Vector4(imm0), new Vector4(imm1));
+                {
+                    float lo = MathF.Min(imm0, imm1);
+                    float hi = MathF.Max(imm0, imm1);
+                    regs[dst] = Vector4.Clamp(a, new Vector4(lo), new Vector4(hi));
                     break;
+                }
                 case TslOpcode.Smoothstep:
                     regs[dst] = new Vector4(
                         Smoothstep(a.X, b.X, c.X),
@@ -153,8 +166,8 @@ public static class TslCpuReferenceVm
                     break;
                 case TslOpcode.Fresnel:
                 {
-                    Vector3 n = Vector3.Normalize(input.WorldNormal);
-                    Vector3 v = Vector3.Normalize(input.WorldViewDir);
+                    Vector3 n = SafeNormalize(input.WorldNormal);
+                    Vector3 v = SafeNormalize(input.WorldViewDir);
                     float ndotv = Saturate(Vector3.Dot(n, v));
                     float f = MathF.Pow(MathF.Max(1f - ndotv, 0f), MathF.Max(imm0, 0.001f)) * imm1;
                     regs[dst] = new Vector4(f, f, f, 1f);
@@ -177,13 +190,14 @@ public static class TslCpuReferenceVm
                     break;
                 case TslOpcode.OutNormal:
                 {
-                    var n = new Vector3(
-                        (a.X * 2f - 1f) * imm0,
-                        (a.Y * 2f - 1f) * imm0,
-                        a.Z * 2f - 1f);
+                    float nx = (a.X * 2f - 1f) * imm0;
+                    float ny = (a.Y * 2f - 1f) * imm0;
+                    float nz = a.Z <= 0.0001f
+                        ? MathF.Sqrt(MathF.Max(1f - (nx * nx + ny * ny), 0f))
+                        : (a.Z * 2f - 1f);
                     if (input.ConvertOutputToUeConventions)
-                        n.Y = -n.Y;
-                    output.TangentNormal = n.LengthSquared() > 1e-8f ? Vector3.Normalize(n) : Vector3.UnitZ;
+                        ny = -ny;
+                    output.TangentNormal = SafeNormalize(new Vector3(nx, ny, nz));
                     break;
                 }
                 case TslOpcode.OutOrm:
@@ -195,8 +209,7 @@ public static class TslCpuReferenceVm
                     output.Emissive = Vector3.Max(new Vector3(a.X, a.Y, a.Z), Vector3.Zero);
                     break;
                 case TslOpcode.OutOpacityWpo:
-                    if ((inst.Aux0 & 1) != 0)
-                        output.Opacity = Saturate(a.X);
+                    if ((inst.Aux0 & 1) != 0) output.Opacity = Saturate(a.X);
                     if ((inst.Aux0 & 2) != 0)
                     {
                         var wpoMeters = new Vector3(b.X, b.Y, b.Z) * imm0;

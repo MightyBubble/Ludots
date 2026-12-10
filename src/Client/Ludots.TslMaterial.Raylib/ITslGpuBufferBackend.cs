@@ -11,10 +11,6 @@ public interface ITslGpuBufferBackend
     int ActiveBufferCount { get; }
 }
 
-/// <summary>
-/// OpenGL 4.30 SSBO backend for the Raylib TSL material plugin.
-/// Resolves GL 4.3 buffer entry points from the active OpenGL context without coupling to core Raylib renderers.
-/// </summary>
 public sealed class OpenGl43TslGpuBufferBackend : ITslGpuBufferBackend
 {
     private const uint GlShaderStorageBuffer = 0x90D2u;
@@ -57,14 +53,26 @@ public sealed class OpenGl43TslGpuBufferBackend : ITslGpuBufferBackend
         if (id == 0)
             throw new InvalidOperationException("OpenGL glGenBuffers returned 0 for TSL SSBO.");
 
-        _bindBuffer(GlShaderStorageBuffer, id);
-        fixed (uint* ptr = words)
+        try
         {
-            _bufferData(GlShaderStorageBuffer, (nint)(words.Length * sizeof(uint)), ptr, GlDynamicDraw);
+            _bindBuffer(GlShaderStorageBuffer, id);
+            fixed (uint* ptr = words)
+            {
+                _bufferData(GlShaderStorageBuffer, (nint)(words.Length * sizeof(uint)), ptr, GlDynamicDraw);
+            }
+            _liveBuffers.Add(id);
+            return id;
         }
-        _bindBuffer(GlShaderStorageBuffer, 0);
-        _liveBuffers.Add(id);
-        return id;
+        catch
+        {
+            uint del = id;
+            _deleteBuffers(1, &del);
+            throw;
+        }
+        finally
+        {
+            _bindBuffer(GlShaderStorageBuffer, 0);
+        }
     }
 
     public unsafe void UpdateSsbo(uint bufferId, ReadOnlySpan<uint> words)
@@ -72,12 +80,18 @@ public sealed class OpenGl43TslGpuBufferBackend : ITslGpuBufferBackend
         if (!_liveBuffers.Contains(bufferId))
             throw new InvalidOperationException($"TSL SSBO {bufferId} is not tracked by this backend.");
 
-        _bindBuffer(GlShaderStorageBuffer, bufferId);
-        fixed (uint* ptr = words)
+        try
         {
-            _bufferData(GlShaderStorageBuffer, (nint)(words.Length * sizeof(uint)), ptr, GlDynamicDraw);
+            _bindBuffer(GlShaderStorageBuffer, bufferId);
+            fixed (uint* ptr = words)
+            {
+                _bufferData(GlShaderStorageBuffer, (nint)(words.Length * sizeof(uint)), ptr, GlDynamicDraw);
+            }
         }
-        _bindBuffer(GlShaderStorageBuffer, 0);
+        finally
+        {
+            _bindBuffer(GlShaderStorageBuffer, 0);
+        }
     }
 
     public void BindSsbo(uint bindingPoint, uint bufferId)

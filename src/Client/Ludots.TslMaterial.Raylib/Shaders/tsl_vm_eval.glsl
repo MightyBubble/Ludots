@@ -1,6 +1,5 @@
 // Cross-platform TSL Material Bytecode VM (OpenGL 4.30 GLSL for Raylib).
 // Matches X28TslMaterial/Shaders/Private/TslMaterialVm.ush opcode-for-opcode (22 opcodes).
-// Hard sandbox guarantees: bounded loop (<= 64 instructions), 16 registers, explicit textureGrad, SSBO hot-swap.
 
 #define TSL_MAX_INSTRUCTIONS 64u
 #define TSL_MAX_REGISTERS    16u
@@ -69,6 +68,32 @@ struct TslVmOutput
     float opacity;
     vec3 worldPositionOffsetMeters;
 };
+
+vec3 tslSafeNormalize(vec3 v)
+{
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : vec3(0.0, 0.0, 1.0);
+}
+
+float tslSafeSmoothstepScalar(float e0, float e1, float x)
+{
+    float denom = e1 - e0;
+    if (abs(denom) < 1e-6)
+    {
+        return (x >= e1) ? 1.0 : 0.0;
+    }
+    float t = clamp((x - e0) / denom, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+vec4 tslSafeSmoothstep4(vec4 e0, vec4 e1, vec4 x)
+{
+    return vec4(
+        tslSafeSmoothstepScalar(e0.x, e1.x, x.x),
+        tslSafeSmoothstepScalar(e0.y, e1.y, x.y),
+        tslSafeSmoothstepScalar(e0.z, e1.z, x.z),
+        tslSafeSmoothstepScalar(e0.w, e1.w, x.w));
+}
 
 vec4 tslSampleSlotGrad(uint slot, vec2 uv, vec2 ddxUv, vec2 ddyUv)
 {
@@ -147,6 +172,14 @@ TslVmOutput evalTslMaterialBytecode(TslVmInput inp)
                     float v = uTslInstanceSlots[baseIdx];
                     regs[safeDst] = vec4(v, v, v, v);
                 }
+                else if (aux1 == 2u)
+                {
+                    regs[safeDst] = vec4(
+                        uTslInstanceSlots[min(baseIdx + 0u, TSL_MAX_INST_SLOTS - 1u)],
+                        uTslInstanceSlots[min(baseIdx + 1u, TSL_MAX_INST_SLOTS - 1u)],
+                        0.0,
+                        1.0);
+                }
                 else if (aux1 == 3u)
                 {
                     regs[safeDst] = vec4(
@@ -171,30 +204,22 @@ TslVmOutput evalTslMaterialBytecode(TslVmInput inp)
             case TSL_OP_UV_TRANSFORM:
                 regs[safeDst] = vec4(A.xy * B.xy + B.zw + C.xy * uTslTimeSec, 0.0, 0.0);
                 break;
-            case TSL_OP_ADD:
-                regs[safeDst] = A + B;
-                break;
-            case TSL_OP_SUB:
-                regs[safeDst] = A - B;
-                break;
-            case TSL_OP_MUL:
-                regs[safeDst] = A * B;
-                break;
-            case TSL_OP_MAD:
-                regs[safeDst] = A * B + C;
-                break;
+            case TSL_OP_ADD: regs[safeDst] = A + B; break;
+            case TSL_OP_SUB: regs[safeDst] = A - B; break;
+            case TSL_OP_MUL: regs[safeDst] = A * B; break;
+            case TSL_OP_MAD: regs[safeDst] = A * B + C; break;
             case TSL_OP_LERP:
                 regs[safeDst] = mix(A, B, (aux0 != 0u) ? C.xxxx : C);
                 break;
             case TSL_OP_CLAMP:
-                regs[safeDst] = clamp(A, vec4(imm0), vec4(imm1));
+                regs[safeDst] = clamp(A, vec4(min(imm0, imm1)), vec4(max(imm0, imm1)));
                 break;
             case TSL_OP_SMOOTHSTEP:
-                regs[safeDst] = smoothstep(A, B, C);
+                regs[safeDst] = tslSafeSmoothstep4(A, B, C);
                 break;
             case TSL_OP_FRESNEL:
             {
-                float ndotv = clamp(dot(normalize(inp.worldNormal), normalize(inp.worldViewDir)), 0.0, 1.0);
+                float ndotv = clamp(dot(tslSafeNormalize(inp.worldNormal), tslSafeNormalize(inp.worldViewDir)), 0.0, 1.0);
                 float f = pow(max(1.0 - ndotv, 0.0), max(imm0, 0.001)) * imm1;
                 regs[safeDst] = vec4(f, f, f, 1.0);
                 break;
@@ -216,9 +241,9 @@ TslVmOutput evalTslMaterialBytecode(TslVmInput inp)
                 break;
             case TSL_OP_OUT_NORMAL:
             {
-                vec3 n = A.rgb * 2.0 - 1.0;
-                n.xy *= imm0;
-                outVal.tangentNormalGl = normalize(n);
+                vec2 nxy = (A.rg * 2.0 - 1.0) * imm0;
+                float nz = (A.b <= 0.0001) ? sqrt(max(1.0 - dot(nxy, nxy), 0.0)) : (A.b * 2.0 - 1.0);
+                outVal.tangentNormalGl = tslSafeNormalize(vec3(nxy.x, nxy.y, nz));
                 break;
             }
             case TSL_OP_OUT_ORM:

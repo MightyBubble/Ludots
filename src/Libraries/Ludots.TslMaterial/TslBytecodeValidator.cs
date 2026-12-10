@@ -12,12 +12,14 @@ public readonly record struct TslValidationReport(
 
 public static class TslBytecodeValidator
 {
+    private static bool IsFloatImmediateOpcode(TslOpcode op) => op is
+        TslOpcode.Clamp or TslOpcode.Fresnel or TslOpcode.SinCos or
+        TslOpcode.OutNormal or TslOpcode.OutOrm or TslOpcode.OutOpacityWpo;
+
     public static TslValidationReport ValidateAndParse(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length < TslBytecodeProtocol.HeaderBytes)
-        {
             return new(TslResult.TruncatedHeader, -1, null);
-        }
 
         var header = new TslBytecodeHeader(
             Magic: BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(0, 4)),
@@ -29,14 +31,10 @@ public static class TslBytecodeValidator
             TextureSlotMask: BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(24, 4)),
             PayloadCrc32: BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(28, 4)));
 
-        if (header.Magic != TslBytecodeProtocol.Magic)
-            return new(TslResult.BadMagic, -1, null);
-        if (header.Version != TslBytecodeProtocol.Version)
-            return new(TslResult.UnsupportedVersion, -1, null);
-        if ((header.Flags & ~(uint)TslProgramFlags.AllValidMask) != 0u)
-            return new(TslResult.InvalidFlags, -1, null);
-        if (!TslBytecodeProtocol.IsValidShellKind(header.ShellKind))
-            return new(TslResult.UnknownShell, -1, null);
+        if (header.Magic != TslBytecodeProtocol.Magic) return new(TslResult.BadMagic, -1, null);
+        if (header.Version != TslBytecodeProtocol.Version) return new(TslResult.UnsupportedVersion, -1, null);
+        if ((header.Flags & ~(uint)TslProgramFlags.AllValidMask) != 0u) return new(TslResult.InvalidFlags, -1, null);
+        if (!TslBytecodeProtocol.IsValidShellKind(header.ShellKind)) return new(TslResult.UnknownShell, -1, null);
         if (header.InstructionCount == 0u || header.InstructionCount > TslBytecodeProtocol.MaxInstructions)
             return new(TslResult.InstructionLimit, -1, null);
         if (header.ConstantCount > TslBytecodeProtocol.MaxConstants)
@@ -70,8 +68,11 @@ public static class TslBytecodeValidator
 
             var inst = new TslInstructionWord(w0, w1, imm0, imm1);
             byte rawOp = (byte)(w0 & 0xFFu);
+            byte swizzle = (byte)((w1 >> 24) & 0xFFu);
             if (rawOp < (byte)TslOpcode.LoadConst || rawOp > (byte)TslOpcode.SplatChannel)
                 return new(TslResult.UnknownOpcode, i, null);
+            if (swizzle != 0)
+                return new(TslResult.InvalidArgument, i, null);
 
             if (inst.Dst >= TslBytecodeProtocol.MaxRegisters
                 || inst.SrcA >= TslBytecodeProtocol.MaxRegisters
@@ -81,11 +82,18 @@ public static class TslBytecodeValidator
                 return new(TslResult.RegisterOutOfRange, i, null);
             }
 
+            if (IsFloatImmediateOpcode(inst.Opcode))
+            {
+                if (!float.IsFinite(inst.Imm0) || !float.IsFinite(inst.Imm1))
+                    return new(TslResult.InvalidArgument, i, null);
+                if (inst.Opcode == TslOpcode.Clamp && inst.Imm0 > inst.Imm1)
+                    return new(TslResult.InvalidArgument, i, null);
+            }
+
             switch (inst.Opcode)
             {
                 case TslOpcode.LoadConst:
-                    if (inst.Aux0 >= header.ConstantCount)
-                        return new(TslResult.ConstantOutOfRange, i, null);
+                    if (inst.Aux0 >= header.ConstantCount) return new(TslResult.ConstantOutOfRange, i, null);
                     break;
                 case TslOpcode.LoadInstanceSlot:
                 {
@@ -101,9 +109,14 @@ public static class TslBytecodeValidator
                         return new(TslResult.TextureSlotUndeclared, i, null);
                     }
                     break;
+                case TslOpcode.Lerp:
+                    if (inst.Aux0 > 1) return new(TslResult.InvalidArgument, i, null);
+                    break;
                 case TslOpcode.SplatChannel:
-                    if (inst.Aux0 > 3)
-                        return new(TslResult.InvalidChannel, i, null);
+                    if (inst.Aux0 > 3) return new(TslResult.InvalidChannel, i, null);
+                    break;
+                case TslOpcode.OutOpacityWpo:
+                    if (inst.Aux0 == 0 || inst.Aux0 > 3) return new(TslResult.InvalidArgument, i, null);
                     break;
                 case TslOpcode.OutBaseColor:
                     hasBaseColorOutput = true;
@@ -124,23 +137,19 @@ public static class TslBytecodeValidator
             float z = BitConverter.UInt32BitsToSingle(BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(offset + 8, 4)));
             float w = BitConverter.UInt32BitsToSingle(BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(offset + 12, 4)));
             offset += TslBytecodeProtocol.ConstantBytes;
+            if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z) || !float.IsFinite(w))
+                return new(TslResult.InvalidArgument, c, null);
             constants[c] = new TslConstantVec4(x, y, z, w);
         }
 
         return new(TslResult.Ok, -1, new TslParsedProgram(header, instructions, constants));
     }
 
-    /// <summary>
-    /// Packs instructions and constants into tightly aligned uint4 words (4 uints per entry)
-    /// for both HLSL StructuredBuffer&lt;uint4&gt; and GLSL std430 uvec4[] SSBO.
-    /// Layout: [0..InstructionCount-1] instructions, [InstructionCount..InstructionCount+ConstantCount-1] constants.
-    /// </summary>
     public static uint[] PackProgramWordsForGpu(TslParsedProgram program)
     {
         int totalEntries = program.Instructions.Length + program.Constants.Length;
         var words = new uint[totalEntries * 4];
         int dst = 0;
-
         foreach (var inst in program.Instructions)
         {
             words[dst++] = inst.Word0;
@@ -148,7 +157,6 @@ public static class TslBytecodeValidator
             words[dst++] = inst.Imm0Bits;
             words[dst++] = inst.Imm1Bits;
         }
-
         foreach (var c in program.Constants)
         {
             words[dst++] = BitConverter.SingleToUInt32Bits(c.X);
@@ -156,7 +164,6 @@ public static class TslBytecodeValidator
             words[dst++] = BitConverter.SingleToUInt32Bits(c.Z);
             words[dst++] = BitConverter.SingleToUInt32Bits(c.W);
         }
-
         return words;
     }
 }

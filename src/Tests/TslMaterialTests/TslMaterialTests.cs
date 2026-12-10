@@ -215,4 +215,72 @@ public sealed class TslMaterialTests
         Assert.That(Ktx2BcnInspector.TryInspect(garbage, out _, out string err), Is.False);
         Assert.That(err, Does.Contain("magic"));
     }
+
+    [Test]
+    public void SecurityAndEdgeCases_DegenerateMathBc5NormalsAndNaNImmediates()
+    {
+        // Build a synthetic bytecode program exercising LoadInstanceSlot(14, 2), BC5 normal (z=0), Smoothstep(edge0==edge1), Fresnel(zero vec)
+        static uint PackW0(TslOpcode op, byte dst, byte a, byte b) =>
+            (uint)op | ((uint)dst << 8) | ((uint)a << 16) | ((uint)b << 24);
+        static uint PackW1(byte c, byte aux0, byte aux1) =>
+            (uint)c | ((uint)aux0 << 8) | ((uint)aux1 << 16);
+
+        var prog = new TslParsedProgram(
+            new TslBytecodeHeader(TslBytecodeProtocol.Magic, 1, 0, (uint)TslShellKind.StaticOpaque, 7, 1, 0b10u, 0),
+            [
+                new TslInstructionWord(PackW0(TslOpcode.LoadInstanceSlot, 0, 0, 0), PackW1(0, 14, 2), 0, 0),
+                new TslInstructionWord(PackW0(TslOpcode.LoadConst, 1, 0, 0), PackW1(0, 0, 0), 0, 0),
+                new TslInstructionWord(PackW0(TslOpcode.Smoothstep, 2, 1, 1), PackW1(0, 0, 0), 0, 0), // edge0 == edge1
+                new TslInstructionWord(PackW0(TslOpcode.Fresnel, 3, 0, 0), PackW1(0, 0, 0), BitConverter.SingleToUInt32Bits(2f), BitConverter.SingleToUInt32Bits(1f)),
+                new TslInstructionWord(PackW0(TslOpcode.OutBaseColor, 0, 2, 0), PackW1(0, 0, 0), 0, 0),
+                new TslInstructionWord(PackW0(TslOpcode.SampleTex, 4, 0, 0), PackW1(0, 1, 0), 0, 0),
+                new TslInstructionWord(PackW0(TslOpcode.OutNormal, 0, 4, 0), PackW1(0, 0, 0), BitConverter.SingleToUInt32Bits(1f), 0),
+            ],
+            [new TslConstantVec4(0.5f, 0.5f, 0.5f, 0.5f)]);
+
+        var inp = new TslVmEvalInput
+        {
+            WorldNormal = Vector3.Zero, // degenerate zero normal
+            WorldViewDir = Vector3.Zero,
+            ConvertOutputToUeConventions = false,
+        };
+        inp.InstanceSlots[14] = 0.7f;
+        inp.InstanceSlots[15] = 0.3f;
+        inp.SampledTextures[1] = new Vector4(0.5f, 0.5f, 0.0f, 1.0f); // BC5 2-channel flat normal (z=0 on GPU)
+
+        var outVal = TslCpuReferenceVm.Evaluate(prog, inp);
+        Assert.That(float.IsFinite(outVal.BaseColor.X), Is.True);
+        Assert.That(outVal.TangentNormal.Z, Is.EqualTo(1.0f).Within(1e-4f)); // Reconstructed +Z, NOT -1!
+
+        // Reject NaN constant pool & Clamp(min > max)
+        var badBuf = new byte[TslBytecodeProtocol.HeaderBytes + 32 + 16];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(0, 4), TslBytecodeProtocol.Magic);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(4, 4), 1u);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(12, 4), (uint)TslShellKind.StaticOpaque);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(16, 4), 2u);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(20, 4), 1u);
+        // inst 0: LoadConst r0 <- c0
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(32, 4), PackW0(TslOpcode.LoadConst, 0, 0, 0));
+        // inst 1: OutBaseColor r0
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(48, 4), PackW0(TslOpcode.OutBaseColor, 0, 0, 0));
+        // const 0: NaN
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(64, 4), BitConverter.SingleToUInt32Bits(float.NaN));
+        uint crc = TslBytecodeProtocol.ComputeCrc32(badBuf.AsSpan(32));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badBuf.AsSpan(28, 4), crc);
+
+        var rep = TslBytecodeValidator.ValidateAndParse(badBuf);
+        Assert.That(rep.IsOk, Is.False);
+        Assert.That(rep.Result, Is.EqualTo(TslResult.InvalidArgument));
+
+        // Standard material refcounting: load twice, unload once -> still active!
+        string matRoot = Path.Combine(ResolveSamplesRoot(), "assets", "Assets", "Materials");
+        var gpu = new FakeTslGpuBufferBackend();
+        var host = new RaylibTslMaterialHost(gpu);
+        var s1 = host.LoadMaterialDirectory(Path.Combine(matRoot, "brick_wall"));
+        var s2 = host.LoadMaterialDirectory(Path.Combine(matRoot, "brick_wall"));
+        host.UnloadMaterial(s1.MaterialHandle);
+        Assert.DoesNotThrow(() => host.BindForDraw(s2.MaterialHandle));
+        host.UnloadMaterial(s2.MaterialHandle);
+        Assert.That(host.ActiveMaterialBindings, Is.EqualTo(0));
+    }
 }

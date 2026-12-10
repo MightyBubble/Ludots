@@ -23,5 +23,6 @@ void main()
     fragTexCoord = vertexTexCoord;
     fragWorldNormal = normalize(vec3(matNormal * vec4(vertexNormal, 0.0)));
     fragWorldTangent = vec4(normalize(vec3(matNormal * vec4(vertexTangent.xyz, 0.0))), vertexTangent.w);
-    gl_Position = mvp * vec4(vertexPosition + uTslWpoOffsetMeters, 1.0);
+    mat4 matViewProj = mvp * inverse(matModel);
+    gl_Position = matViewProj * worldPos;
 }
