@@ -49,9 +49,9 @@ public static class TslMaterialManifestLoader
         string? bytecodePath = null;
         if (mode == "bytecode")
         {
-            bytecodePath = root.TryGetProperty("bytecode", out var bc) && bc.ValueKind == JsonValueKind.String
-                ? bc.GetString()
-                : "program.tslbc";
+            if (!root.TryGetProperty("bytecode", out var bc) || bc.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(bc.GetString()))
+                throw new InvalidDataException($"Missing required 'bytecode' path for bytecode material '{materialId}'.");
+            bytecodePath = bc.GetString();
             ValidateSafeRelativePath(bytecodePath!, "bytecode");
             string fullBc = Path.Combine(materialDirectory, bytecodePath!);
             if (!File.Exists(fullBc))
