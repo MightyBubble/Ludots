@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>Ludots.TslMaterial.Raylib</AssemblyName>
+    <RootNamespace>Ludots.TslMaterial.Raylib</RootNamespace>
+    <Description>Standalone Raylib OpenGL 4.3 TSL material bytecode interpreter plugin (zero reverse dependency from core Raylib render).</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Libraries\Ludots.TslMaterial\Ludots.TslMaterial.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Shaders\tsl_vm_eval.glsl">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="Shaders\tsl_static.vs">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="Shaders\tsl_static.fs">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="Shaders\tsl_shadow_cutout.fs">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>
