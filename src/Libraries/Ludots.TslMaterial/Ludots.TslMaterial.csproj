@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Ludots.TslMaterial</AssemblyName>
+    <RootNamespace>Ludots.TslMaterial</RootNamespace>
+    <Description>Cross-platform TSL material bytecode protocol, validator, KTX2 inspector, registry, and CPU reference interpreter.</Description>
+  </PropertyGroup>
+</Project>
