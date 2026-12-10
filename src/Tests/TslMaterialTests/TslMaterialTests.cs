@@ -283,4 +283,45 @@ public sealed class TslMaterialTests
         host.UnloadMaterial(s2.MaterialHandle);
         Assert.That(host.ActiveMaterialBindings, Is.EqualTo(0));
     }
+
+    [Test]
+    public void RaylibHotReloader_DetectsDiskWriteAndUpdatesSsboWithoutRecompile()
+    {
+        string bannerSrc = Path.Combine(ResolveSamplesRoot(), "assets", "Assets", "Materials", "burning_banner");
+        string tempDir = Path.Combine(Path.GetTempPath(), "tsl_hotwatch_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(tempDir, "textures"));
+        try
+        {
+            foreach (string f in Directory.GetFiles(bannerSrc, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(bannerSrc, f);
+                string dst = Path.Combine(tempDir, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                File.Copy(f, dst, overwrite: true);
+            }
+
+            var gpu = new FakeTslGpuBufferBackend();
+            var host = new RaylibTslMaterialHost(gpu);
+            var binding = host.LoadMaterialDirectory(tempDir);
+            string bcPath = Path.Combine(tempDir, "program.tslbc");
+            byte[] bytes = File.ReadAllBytes(bcPath);
+
+            using var reloader = new RaylibTslHotReloader(host, binding.MaterialHandle, bcPath);
+            // Simulate external TslMaterialStudio saving updated bytecode to disk
+            File.WriteAllBytes(bcPath, bytes);
+            var sw = Stopwatch.StartNew();
+            while (reloader.ReloadCount == 0 && sw.ElapsedMilliseconds < 2000)
+                Thread.Sleep(25);
+
+            Assert.That(reloader.ReloadCount, Is.GreaterThanOrEqualTo(1));
+            Assert.That(gpu.TotalHotUpdates, Is.GreaterThanOrEqualTo(1));
+            Assert.That(host.MotherShellCompileCount, Is.EqualTo(6));
+            host.UnloadMaterial(binding.MaterialHandle);
+            Assert.That(gpu.ActiveBufferCount, Is.EqualTo(0));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }
